@@ -1,6 +1,6 @@
 // Ideasbook offline helper: keeps the app itself available without a connection.
 // Your ideas are not here; they live in this browser's storage on your phone.
-const CACHE = 'ideasbook-v1';
+const CACHE = 'ideasbook-v2';
 const CORE = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './icon-maskable-512.png', './icon-180.png', './icon-64.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(CORE)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', e => {

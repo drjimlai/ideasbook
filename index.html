@@ -197,6 +197,13 @@ select.field{appearance:none;-webkit-appearance:none;background-image:linear-gra
 #capText{display:block;width:100%;min-height:132px;max-height:46vh;border:0;background:transparent;resize:none;font:20px/1.5 var(--serif);outline:none;padding:2px 2px 6px}
 #capText::placeholder{color:var(--ink3)}
 .interim{font:italic 18px/1.4 var(--serif);color:var(--ink3);padding:0 2px 8px}
+.dictbar{display:flex;align-items:center;gap:4px 6px;flex-wrap:wrap;padding:0 0 8px}
+#dDict{padding:10px 0 0}
+.live{display:inline-flex;align-items:center;gap:7px;font-size:13px;font-weight:700;color:var(--accent);margin-right:4px}
+.live i{width:9px;height:9px;border-radius:50%;background:var(--accent);animation:blink 1.1s ease-in-out infinite}
+@keyframes blink{50%{opacity:.25}}
+.cd{font-size:14px;font-weight:600;color:var(--ink2,inherit);margin-right:4px}
+.cd b{font-variant-numeric:tabular-nums}
 .captools{display:flex;align-items:center;gap:8px;padding-top:10px;border-top:1px solid var(--rule)}
 .mic{width:56px;height:56px;border-radius:50%;background:var(--accent);color:#fff;display:grid;place-items:center;flex:none;box-shadow:0 4px 14px rgba(224,69,43,.35)}
 .mic .ic{width:26px;height:26px}
@@ -426,6 +433,7 @@ select.field{appearance:none;-webkit-appearance:none;background-image:linear-gra
             <label class="sr" for="capText">Your idea</label>
             <textarea id="capText" rows="4" placeholder="Type it, say it, or add a photo…" enterkeyhint="enter"></textarea>
             <p class="interim" id="capInterim" hidden></p>
+            <div class="dictbar" id="capDict" hidden></div>
             <div class="thumbs" id="capPhotos" hidden></div>
             <div class="captools">
               <button class="mic" id="micBtn" type="button" data-a="mic" aria-label="Dictate" aria-pressed="false"><span data-ic="mic"></span></button>
@@ -1060,6 +1068,10 @@ class MemoryStore {
 class ClaudeStore {
   constructor(db, userId, assets) {
     this.kind = 'claude'; this.db = db; this.assets = assets; this.q = new Map(); this.inflight = 0; this.days = new Map(); this.unsubs = [];
+    // Ideas and compilations not yet confirmed by Claude wait here on this device, so a dropped connection loses nothing
+    this.obKey = 'outbox:' + userId; this.outbox = LS.get(this.obKey, {}) || {}; this.later = new Map(); this.rt = 0; this.offToast = 0;
+    addEventListener('online', () => this.flush()); addEventListener('offline', () => Sync.render());
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) this.flush(); });
     const root = 'data/users/' + userId;
     this.settingsRef = db.doc(root + '/settings');
     const vault = db.doc(root + '/vault');
@@ -1095,25 +1107,47 @@ class ClaudeStore {
       }, fail('activity')));
     });
   }
-  write(ref, data) {
+  write(ref, data, keep = false) {
     const k = ref.path; let q = this.q.get(k);
     if (!q) { q = { ref, next: null, busy: false }; this.q.set(k, q); }
+    if (keep) { this.outbox[k] = data; this.saveOutbox(); }
     q.next = data; if (!q.busy) this.drain(q);
   }
+  saveOutbox() { if (!LS.set(this.obKey, this.outbox)) console.warn('outbox not kept'); Sync.render(); }
   async drain(q) {
     q.busy = true; this.inflight++; Sync.render();
     while (q.next) {
-      const d = q.next; q.next = null;
-      try { await q.ref.set(d); }
-      catch (e) {
-        if (e?.code === 'unavailable') { await sleep(700 + Math.random() * 900); try { await q.ref.set(d); continue; } catch (e2) { storeError(e2); continue; } }
-        storeError(e);
+      const d = q.next; q.next = null; let done = false, fatal = null;
+      for (let tries = 0; tries < 2 && !done && !fatal; tries++) {
+        if (tries) await sleep(700 + Math.random() * 900);
+        try { await withTimeout(q.ref.set(d), 15000); done = true; }
+        catch (e) { if (/^(invalid_argument|revoked|not_granted|quota_exceeded|permission_denied)$/.test(e?.code || '')) fatal = e; }
+      }
+      const k = q.ref.path, mine = this.outbox[k] === d;
+      if (done) { if (mine) { delete this.outbox[k]; this.saveOutbox(); } if (this.later.get(k) === d) this.later.delete(k); }
+      else if (fatal) { storeError(fatal); if (mine) { delete this.outbox[k]; this.saveOutbox(); } this.later.delete(k); }
+      else {
+        // No connection: hold on to it and send it once the connection is back (ideas and compilations even survive a reload)
+        if (!(k in this.outbox)) this.later.set(k, d);
+        if (Date.now() - this.offToast > 60000) { this.offToast = Date.now(); Toast.show('No connection. Your ideas are kept on this device and sync when you’re back online.'); }
+        this.retrySoon();
       }
     }
     q.busy = false; this.inflight--; Sync.render();
   }
-  putIdea(i) { this.write(this.ideasCol.doc(i.id), clone(i)); }
-  putComp(c) { this.write(this.compsCol.doc(c.id), clone(c)); }
+  retrySoon() { if (!this.rt) this.rt = setTimeout(() => { this.rt = 0; this.flush(); }, navigator.onLine ? 15000 : 60000); }
+  // Send whatever is still waiting: on start, when the connection returns, and when the app comes back to the front
+  flush() {
+    for (const [k, data] of [...Object.entries(this.outbox), ...this.later]) {
+      let q = this.q.get(k);
+      if (!q) { q = { ref: this.db.doc(k), next: null, busy: false }; this.q.set(k, q); }
+      if (q.busy) continue;
+      q.next = data; this.drain(q);
+    }
+  }
+  waiting() { return Object.keys(this.outbox).length + this.later.size; }
+  putIdea(i) { this.write(this.ideasCol.doc(i.id), clone(i), true); }
+  putComp(c) { this.write(this.compsCol.doc(c.id), clone(c), true); }
   putSettings(s) { this.write(this.settingsRef, clone(s)); }
   addActivity(ev) {
     const day = dayKey(ev.at); const arr = (this.days.get(day) || []).concat([ev]).slice(-500);
@@ -1129,7 +1163,7 @@ class ClaudeStore {
   async photoBlob(ref, thumb) { const u = await this.photoURL(ref, thumb); if (!u) return null; const r = await fetch(u); return r.ok ? r.blob() : null; }
   delPhoto(ref) { if (ref?.k === 'asset' && this.assets) { this.assets.delete(ref.id).catch(() => {}); if (ref.tid) this.assets.delete(ref.tid).catch(() => {}); } }
   async clearAll() {}
-  pending() { return this.inflight; }
+  pending() { return this.inflight + this.waiting(); }
 }
 
 // Facade: the app talks to Store; calls made before an adapter is chosen are queued.
@@ -1171,6 +1205,7 @@ const Sync = {
     let s = 'ok', txt = 'Saved';
     if (this.warn) { s = 'warn'; txt = this.warn; }
     else if (k === 'pending' || this.loading) { s = 'busy'; txt = 'Opening…'; }
+    else if (p && k === 'claude' && !navigator.onLine) { s = 'local'; txt = 'Kept on this device'; }
     else if (p) { s = 'busy'; txt = 'Saving…'; }
     else if (this.stale) { s = 'busy'; txt = 'Reconnecting'; }
     else if (k === 'memory') { s = 'warn'; txt = 'Not saving'; }
@@ -1219,7 +1254,7 @@ const APPLY_PROMPTS = {
 
 function defaultSettings() {
   return { v: 1, categories: CATS_DEFAULT.map(c => ({ ...c, builtin: true, hidden: false })), learned: {}, ai: { sort: true, photos: true }, gemini: { model: 'gemini-3.5-flash-lite' },
-    voiceLang: '', devices: {}, lastPackAt: 0, author: '', updatedAt: 0 };
+    voiceLang: '', voiceAutoSave: 5, devices: {}, lastPackAt: 0, author: '', updatedAt: 0 };
 }
 
 const S = {
@@ -1512,47 +1547,178 @@ function refreshAIBits() { if (S.view === 'capture') renderCaptureSort(); if (S.
 // Voice dictation: Claude's dictation inside Claude, Web Speech API when self-hosted, typing otherwise
 // ============================================================
 const Voice = {
-  kind: null, cap: null, rec: null, on: false, want: false, h: {},
+  kind: null, cap: null, rec: null, on: false, live: false, heard: false, want: false, wd: 0, qt: 0, h: {},
+  // where the words go (the capture box, or an idea's own page), the live guess not yet settled, and a count of listening sessions
+  target: 'capture', lastPartial: '', sess: 0,
   init() { if (!IN_CLAUDE && (window.SpeechRecognition || window.webkitSpeechRecognition)) this.kind = 'web'; },
+  // Every burst of words restarts the quiet timer; when it runs out, the capture box decides whether to save
+  words() {
+    clearTimeout(this.qt); this.qt = 0;
+    const secs = +(S.settings.voiceAutoSave ?? 5), cap = this.on && this.target === 'capture' && secs > 0;
+    if (cap) this.qt = setTimeout(() => { this.qt = 0; if (this.on) this.h.quiet?.(); }, secs * 1000);
+    this.h.words?.(cap ? secs : 0);
+  },
+  hush() { clearTimeout(this.qt); this.qt = 0; },
+  // Words heard but never settled (the screen went off, the phrase was cut short) still go into the text
+  keepPartial() { const t = this.lastPartial; if (!t) return; this.lastPartial = ''; this.h.final?.(t, { pending: true }); },
   setCap(d) {
     if (!d) return; this.cap = d; this.kind = 'claude';
-    d.onPartial(({ text }) => this.h.partial?.(text || ''));
-    d.onFinal(({ text }) => this.h.final?.(text || ''));
-    d.onState(({ state, reason }) => { this.on = state === 'listening'; if (!this.on) this.h.partial?.(''); this.h.state?.(this.on, reason); });
+    d.onPartial(({ text }) => { this.lastPartial = text || ''; this.h.partial?.(this.lastPartial); this.words(); });
+    d.onFinal(({ text }) => { this.lastPartial = ''; this.h.final?.(text || ''); this.words(); });
+    d.onState(({ state, reason }) => {
+      this.heard = true;
+      if (state === 'listening' || state === 'idle') { clearTimeout(this.wd); this.wd = 0; }
+      if (state === 'idle' && (reason === 'not_granted' || reason === 'unavailable')) this.kind = null;
+      // "starting" and "listening" both show the red stop button, so a tap can always stop it
+      const on = state === 'starting' || state === 'listening';
+      this.live = state === 'listening';
+      if (!on) this.keepPartial();
+      if (on === this.on) { renderCapHint(); return; }
+      this.on = on; if (!on) { this.hush(); this.h.partial?.(''); } this.h.state?.(on, reason);
+    });
   },
   available() { return !!this.kind; },
   toggle() { if (this.on || this.want) this.stop(); else this.start(); },
   start() {
+    this.lastPartial = ''; this.sess++;
     if (this.kind === 'claude') {
-      this.on = true; this.h.state?.(true);
-      this.cap.start().catch(e => { this.on = false; this.h.state?.(false, e?.code || 'error'); if (e?.code === 'not_granted') { this.kind = null; this.h.state?.(false, 'not_granted'); } });
+      const d = this.cap; this.heard = false; this.live = false;
+      let p; try { p = d.start(); } catch (e) { p = Promise.reject(e); } // straight from the tap, before anything else
+      if (!this.on) { this.on = true; this.h.state?.(true); }
+      clearTimeout(this.wd);
+      // A window that never answers (an installed app's own window can be one) must not pulse for ever
+      this.wd = setTimeout(() => {
+        this.wd = 0; if (this.heard || !this.on) return;
+        this.kind = null; this.on = false; this.h.partial?.(''); this.h.state?.(false, 'no_answer');
+        try { Promise.resolve(d.stop()).catch(() => {}); } catch {}
+      }, 8000);
+      Promise.resolve(p).catch(e => {
+        const code = e?.code || 'upstream_error';
+        clearTimeout(this.wd); this.wd = 0;
+        if (code === 'not_granted' || code === 'unavailable') this.kind = null;
+        if (code === 'stopped' || !this.on) { renderCapHint(); return; }
+        this.on = false; this.live = false; this.h.partial?.(''); this.h.state?.(false, code);
+      });
       return;
     }
     if (this.kind === 'web') {
       const SR = window.SpeechRecognition || window.webkitSpeechRecognition; const r = this.rec = new SR();
       r.lang = S.settings.voiceLang || LOC || 'en-US'; r.interimResults = true; r.continuous = !/Android/i.test(navigator.userAgent); r.maxAlternatives = 1; this.want = true;
-      r.onresult = e => { let interim = ''; for (let k = e.resultIndex; k < e.results.length; k++) { const res = e.results[k]; if (res.isFinal) this.h.final?.(res[0].transcript); else interim += res[0].transcript; } this.h.partial?.(interim); };
-      r.onerror = e => { if (/not-allowed|service-not-allowed|audio-capture|language-not-supported/.test(e.error)) { this.want = false; this.h.state?.(false, e.error); } };
-      r.onend = () => { if (this.want && this.rec === r) { try { r.start(); return; } catch {} } this.on = false; this.want = false; this.h.partial?.(''); this.h.state?.(false); };
-      try { r.start(); this.on = true; this.h.state?.(true); } catch { this.want = false; this.on = false; this.h.state?.(false, 'error'); }
+      r.onresult = e => { let interim = ''; for (let k = e.resultIndex; k < e.results.length; k++) { const res = e.results[k]; if (res.isFinal) { this.lastPartial = ''; this.h.final?.(res[0].transcript); } else interim += res[0].transcript; } this.lastPartial = interim; this.h.partial?.(interim); this.words(); };
+      r.onerror = e => { if (/not-allowed|service-not-allowed|audio-capture|language-not-supported|network/.test(e.error)) { this.want = false; this.h.state?.(false, e.error); } };
+      let quick = 0, t0 = 0; const go = () => { t0 = Date.now(); r.start(); };
+      r.onend = () => {
+        // Android ends after each phrase: words it never settled are kept, not dropped
+        if (this.lastPartial) { this.keepPartial(); this.h.partial?.(''); }
+        // Restart after each phrase, but give up if it keeps ending the moment it starts (a recogniser that can't run here)
+        if (this.want && this.rec === r) { quick = Date.now() - t0 < 400 ? quick + 1 : 0; if (quick < 5) { try { go(); return; } catch {} } else this.h.state?.(false, 'network'); }
+        this.on = false; this.live = false; this.want = false; this.hush(); this.h.partial?.(''); this.h.state?.(false);
+      };
+      try { go(); this.on = true; this.live = true; this.h.state?.(true); } catch { this.want = false; this.on = false; this.live = false; this.h.state?.(false, 'error'); }
       return;
     }
     this.h.state?.(false, 'unsupported');
   },
-  async stop() {
-    this.want = false;
-    if (this.kind === 'claude' && this.cap) { try { await this.cap.stop(); } catch {} this.on = false; this.h.state?.(false); }
-    else if (this.rec) { try { this.rec.stop(); } catch {} }
+  stop() {
+    this.want = false; this.hush();
+    if (this.cap && this.kind !== 'web') {
+      clearTimeout(this.wd); this.wd = 0;
+      // Reset the button first: never wait on Claude before the tap shows
+      if (this.on) { this.on = false; this.live = false; this.h.partial?.(''); this.h.state?.(false); }
+      let p; try { p = Promise.resolve(this.cap.stop()).catch(() => {}); } catch { p = Promise.resolve(); }
+      // A caller (Save) may wait briefly for the last words, but never for ever
+      return Promise.race([p, new Promise(r => setTimeout(r, 2500))]);
+    }
+    if (this.rec && this.kind === 'web') {
+      const r = this.rec;
+      if (this.on) { this.on = false; this.live = false; this.h.partial?.(''); this.h.state?.(false); }
+      // Wait briefly for the recogniser's last words before anyone saves
+      return new Promise(res => { const t = setTimeout(res, 1500); r.addEventListener('end', () => { clearTimeout(t); res(); }, { once: true }); try { r.stop(); } catch { clearTimeout(t); res(); } });
+    }
+    return Promise.resolve();
   }
 };
+// Windows has its own voice typing (Windows key + H) that works in any text box
+function onWindows() { return /Windows/i.test(navigator.userAgent || ''); }
+function kbDictation() { return onWindows() ? 'Press the Windows key + H to dictate instead.' : 'Your keyboard’s mic button works instead.'; }
+function autoSaveSecs() { return +(S.settings.voiceAutoSave ?? 5); }
+// Saves what is in the capture box, unless it is empty or only a category said ahead of the idea
+function savePendingIdea(o) {
+  const text = $('#capText').value, lead = leadCategory(text);
+  if (!text.trim() || (lead && !lead.rest.trim())) return false;
+  ACT.saveIdea(o); return true;
+}
+// The keyboard's own mic (which also works offline) drops in several words at once, which typing never does.
+// Once that happens, a pause saves the idea the same way it does with the red mic.
+let kbQuiet = 0;
+function kbVoiceInput(e) {
+  clearTimeout(kbQuiet); kbQuiet = 0;
+  if (Voice.on) return;
+  if (/\S\s+\S/.test(e?.data || '') && !/^insertFrom/.test(e?.inputType || '') && !S.draft.kbVoice) { S.draft.kbVoice = true; S.draft.via = 'voice'; renderCapHint(); }
+  if (S.draft.kbVoice) kbArm();
+}
+// A pause in keyboard dictation offers Delete or Add now, then saves by itself
+function kbArm() {
+  clearTimeout(kbQuiet); kbQuiet = 0;
+  const secs = autoSaveSecs(); if (!(secs > 0)) return;
+  kbQuiet = setTimeout(() => { kbQuiet = 0; if (!Voice.on && S.draft.kbVoice) { Review.hide(); savePendingIdea({ keepListening: true }); } }, secs * 1000);
+  Review.arm(secs);
+}
+addEventListener('online', () => renderCapHint()); addEventListener('offline', () => renderCapHint());
 function insertAtCursor(ta, text) {
-  text = String(text || '').trim(); if (!text) return;
-  const v = ta.value, pos = ta.selectionStart ?? v.length, before = v.slice(0, pos), after = v.slice(pos);
+  text = String(text || '').trim(); if (!text) return '';
+  const v = ta.value; let pos = ta.selectionStart ?? v.length; if (pos > v.length) pos = v.length;
+  const before = v.slice(0, pos), after = v.slice(pos);
   const sp = before && !/\s$/.test(before) ? ' ' : ''; const cap = !before.trim() || /[.!?\n]\s*$/.test(before);
-  const t = cap ? text[0].toUpperCase() + text.slice(1) : text;
-  ta.value = before + sp + t + after; const np = (before + sp + t).length;
+  const ins = sp + (cap ? text[0].toUpperCase() + text.slice(1) : text);
+  ta.value = before + ins + after; const np = (before + ins).length;
   try { ta.setSelectionRange(np, np); } catch {}
   ta.dispatchEvent(new Event('input', { bubbles: true }));
+  return ins;
+}
+// Remembers each dictated phrase so the last one can be taken back, and stops repeats
+// (some phones send the same words again, or a longer version of the previous phrase).
+const normSpeech = s => String(s || '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+class DictWriter {
+  constructor(getTa, { orphan, onChange } = {}) { this.getTa = getTa; this.orphan = orphan; this.onChange = onChange; this.segs = []; }
+  write(text, { pending = false } = {}) {
+    const ta = this.getTa(); text = String(text || '').trim(); if (!text) return;
+    if (!ta) { this.orphan?.(text); return; } // the box has gone (page closed): the words still go to the idea
+    const last = this.segs[this.segs.length - 1];
+    if (last && Date.now() - last.at < 45000 && ta.value.lastIndexOf(last.ins) >= 0) {
+      const a = normSpeech(last.text), b = normSpeech(text);
+      if (a && b === a) { if (last.pending && !pending && text !== last.text) this.replaceLast(text, false); else last.pending = last.pending && pending; return; }
+      // a phrase kept from an unsettled guess is swapped for the settled version when it arrives in the same listening session
+      if (a && (b.startsWith(a + ' ') || (last.pending && (a.startsWith(b) || (last.sess === Voice.sess && Date.now() - last.at < 8000))))) { this.replaceLast(text, pending); return; }
+    }
+    const ins = insertAtCursor(ta, text);
+    if (ins) { this.segs.push({ ins, text, at: Date.now(), pending, sess: Voice.sess }); this.onChange?.(); }
+  }
+  replaceLast(text, pending) {
+    const ta = this.getTa(), last = this.segs[this.segs.length - 1], i = ta.value.lastIndexOf(last.ins); if (i < 0) return;
+    const lead = last.ins.match(/^\s*/)[0], body = last.ins.slice(lead.length);
+    let t = text.trim(); if (body && body[0] === body[0].toUpperCase() && body[0] !== body[0].toLowerCase()) t = t[0].toUpperCase() + t.slice(1);
+    const ins = lead + t; ta.value = ta.value.slice(0, i) + ins + ta.value.slice(i + last.ins.length);
+    try { ta.setSelectionRange(i + ins.length, i + ins.length); } catch {}
+    Object.assign(last, { ins, text, at: Date.now(), pending });
+    ta.dispatchEvent(new Event('input', { bubbles: true })); this.onChange?.();
+  }
+  undoLast() {
+    const ta = this.getTa(), s = this.segs.pop(); if (!ta || !s) return false;
+    const i = ta.value.lastIndexOf(s.ins); if (i < 0) return false;
+    ta.value = ta.value.slice(0, i) + ta.value.slice(i + s.ins.length);
+    try { ta.setSelectionRange(i, i); } catch {}
+    ta.dispatchEvent(new Event('input', { bubbles: true })); this.onChange?.(); return true;
+  }
+  // drop phrases the person has since edited or deleted by hand; true if any went
+  prune() { const v = this.getTa()?.value ?? '', n = this.segs.length; this.segs = this.segs.filter(s => v.includes(s.ins)); return this.segs.length !== n; }
+  reset() { this.segs = []; }
+}
+// Adds words to the end of a text the way dictation would (space, capital after a full stop), skipping an exact repeat.
+function appendSpeech(v, t) {
+  v = v || ''; t = String(t || '').trim(); if (!t || (normSpeech(t) && normSpeech(v).endsWith(normSpeech(t)))) return v;
+  const sp = v && !/\s$/.test(v) ? ' ' : '', cap = !v.trim() || /[.!?\n]\s*$/.test(v);
+  return v + sp + (cap ? t[0].toUpperCase() + t.slice(1) : t);
 }
 
 // ============================================================
@@ -1785,7 +1951,13 @@ const persistDraft = debounce(() => { const d = S.draft; LS.set('draft', { text:
 
 function initCapture() {
   const ta = $('#capText'); ta.value = S.draft.text || ''; autoGrow(ta);
-  ta.addEventListener('input', () => { S.draft.text = ta.value; autoGrow(ta); onDraftChange(); persistDraft(); });
+  ta.addEventListener('input', e => {
+    S.draft.text = ta.value; autoGrow(ta); onDraftChange(); persistDraft(); kbVoiceInput(e);
+    // typing a fix while the red mic listens: hold off saving by itself until the next spoken words
+    if (e.isTrusted && Voice.on && Voice.target === 'capture') Review.hold();
+    if (Dict.capture.segs.length && Dict.capture.prune()) renderDictBars();
+  });
+  ta.addEventListener('pointerdown', () => { if (Voice.on && Voice.target === 'capture' && ta.value.trim()) Review.hold(); });
   ta.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); ACT.saveIdea(); } });
   document.addEventListener('paste', e => {
     if (S.view !== 'capture' || !$('#sheet').hidden || $('#dlgHost').children.length) return;
@@ -1800,25 +1972,172 @@ function initCapture() {
   $('#fCamera').addEventListener('change', e => { addDraftPhotos([...e.target.files], 'camera'); e.target.value = ''; });
   $('#fGallery').addEventListener('change', e => { addDraftPhotos([...e.target.files], 'gallery'); e.target.value = ''; });
   Voice.h = {
-    partial: t => { const el = $('#capInterim'); el.textContent = t; el.hidden = !t; },
-    final: t => { insertAtCursor($('#capText'), t); S.draft.via = 'voice'; },
+    partial: t => { const el = Voice.target === 'detail' ? $('#dInterim') : $('#capInterim'); if (el) { el.textContent = t; el.hidden = !t; } },
+    final: (t, o) => {
+      if (Voice.target === 'detail') { Dict.detail.write(t, o); renderDictBars(); return; }
+      if (Voice.target !== 'capture') return; // words still arriving after an Undo are dropped on purpose
+      const ta = $('#capText');
+      // A category said on its own before anything else is a command: mark the pause so the word stays out of the idea
+      if (!ta.value.trim()) { const l = leadCategory(t); if (l && !l.rest.trim() && !/[.,:;!?…—–-]\s*$/.test(String(t).trim())) t = String(t).trim() + '.'; }
+      Dict.capture.write(t, o); S.draft.via = 'voice'; renderDictBars();
+    },
+    // A long pause after an idea saves it and keeps listening for the next one, until the red button is tapped
+    quiet: () => { if (Voice.target !== 'capture') return; Review.hide(); savePendingIdea({ keepListening: true }); },
+    // Words just came in: Delete or Add now comes back at the next pause
+    words: secs => Review.arm(secs),
     state: (on, reason) => {
-      const b = $('#micBtn'); b.classList.toggle('on', on); b.setAttribute('aria-pressed', String(on)); b.innerHTML = ic(on ? 'stop' : 'mic'); b.setAttribute('aria-label', on ? 'Stop dictation' : 'Dictate');
-      if (!on) $('#capInterim').hidden = true;
+      const capOn = on && Voice.target === 'capture', b = $('#micBtn'); b.classList.toggle('on', capOn); b.setAttribute('aria-pressed', String(capOn)); b.innerHTML = ic(capOn ? 'stop' : 'mic'); b.setAttribute('aria-label', capOn ? 'Stop dictation' : 'Dictate');
+      if (!on) { $('#capInterim').hidden = true; const di = $('#dInterim'); if (di) di.hidden = true; Review.hide(); }
       if (/not-allowed|not_granted|service-not-allowed/.test(reason || '')) Toast.show('Microphone access was refused. You can type, or use your keyboard’s mic.');
       else if (reason === 'audio-capture') Toast.show('No microphone was found.');
       else if (reason === 'language-not-supported') Toast.show('That dictation language isn’t supported. Change it in Settings.');
-      renderCapHint();
+      else if (reason === 'no_answer' || reason === 'unavailable') Toast.show('Dictation didn’t start in this window. ' + kbDictation());
+      else if (reason === 'rate_limited' || reason === 'upstream_error') Toast.show('Dictation hit a snag. Try again in a moment.');
+      else if (reason === 'network') Toast.show('The red mic needs an internet connection. Use your keyboard’s mic instead.');
+      // Listening that ends another way (Claude's own Stop, the screen going off, the one-hour limit) still keeps the idea
+      if (!on && Voice.target === 'capture' && autoSaveSecs() > 0 && /^(viewer_stopped|hidden|time_limit)$/.test(reason || '')) savePendingIdea();
+      // ...and says so, last, so the note isn't pushed out by the save messages; the hint keeps it until the mic is tapped again
+      Voice.note = on ? '' : reason === 'hidden' ? 'Dictation stopped when the screen went off or you left the page. Tap the mic to carry on.' : reason === 'time_limit' ? 'Dictation stopped after a long stretch. Tap the mic to carry on.' : '';
+      if (Voice.note) Toast.show(Voice.note, { ms: 8000 });
+      if (!on && Voice.target === 'detail' && Dict.detail.redo) finishRedo();
+      renderCapHint(); renderDictBars();
     }
   };
 }
+const Dict = {
+  capture: new DictWriter(() => $('#capText')),
+  // dictation into an idea's page belongs to the idea it started on, even if that page is closed or another opens
+  // and is saved straight away, so a screen refresh can never put back the older text mid-sentence
+  detail: new DictWriter(() => S.openId && S.openId === Dict.detail.ideaId ? $('#dText') : null, {
+    orphan: t => { const i = S.ideas.get(Dict.detail.ideaId); if (!i || i.deleted) return; const v = appendSpeech(i.text, t); if (v !== (i.text || '')) { i.text = v; putIdea(i); } },
+    onChange: () => saveDetailText()
+  })
+};
+// After "Start over" on an idea's page, once the new dictation ends, sort and title it again as a new idea would be.
+function finishRedo() {
+  const id = Dict.detail.redo; Dict.detail.redo = null; if (!id) return;
+  if (S.openId === id) flushDetailEdits();
+  const i = S.ideas.get(id); if (!i || i.deleted || !(i.text || '').trim()) return;
+  if (AI.provider() && S.settings.ai?.sort !== false) refineWithAI(id, false).then(() => { if (S.openId === id) renderDetail(); });
+}
+function dictBarHTML(t) {
+  const on = Voice.on && Voice.target === t, n = Dict[t].segs.length, can = Voice.available();
+  if (t === 'capture' && Review.on) return `<span class="cd" role="status">${Review.held ? 'Not saved yet' : `Saving in <b>${Review.left()}</b>…`}</span><button type="button" class="btn sm danger" data-a="dictDelete">${ic('trash')}Delete</button><button type="button" class="btn sm primary" data-a="dictAddNow">${ic('check')}Add now</button>`;
+  return `${on ? '<span class="live"><i></i>Listening</span>' : ''}${t === 'detail' && can ? `<button type="button" class="btn sm${on ? ' accent' : ''}" data-a="detMic" aria-pressed="${on}">${ic(on ? 'stop' : 'mic')}${on ? 'Stop' : 'Dictate'}</button>` : ''}${n ? `<button type="button" class="btn sm ghost" data-a="dictUndo" data-t="${t}">${ic('undo')}Undo last phrase</button>` : ''}${t === 'detail' || on || n ? `<button type="button" class="btn sm ghost" data-a="dictRedo" data-t="${t}">${ic('refresh')}${can ? 'Start over' : 'Clear text'}</button>` : ''}`;
+}
+const barHTML = new WeakMap(); // redraw a bar only when it changes, so a tap in progress is never lost
+function renderDictBars() {
+  const put = (el, h) => { if (el && barHTML.get(el) !== h) { barHTML.set(el, h); el.innerHTML = h; } };
+  const c = $('#capDict'); if (c) { const h = dictBarHTML('capture'); c.hidden = !h; put(c, h); }
+  put($('#dDict'), dictBarHTML('detail'));
+}
+ACT.dictUndo = el => { const t = el.dataset.t; if (!Dict[t].undoLast()) Toast.show('That phrase was changed after it was dictated, so edit the text instead.'); if (t === 'capture' && Voice.on && Voice.target === 'capture') Voice.words(); renderDictBars(); };
+ACT.dictRedo = el => {
+  const t = el.dataset.t, ta = t === 'detail' ? $('#dText') : $('#capText'); if (!ta) return;
+  const prev = ta.value, prevSegs = Dict[t].segs.slice(), listening = Voice.on && Voice.target === t;
+  const idea = t === 'detail' ? S.ideas.get(S.openId) : null, tEl = $('#dTitle'), aiTitle = idea?.titleSrc === 'ai' ? idea.title : null;
+  if (t === 'detail') Dict.detail.ideaId = S.openId;
+  if (!prev.trim() && !listening && Voice.available()) { Voice.target = t; Voice.start(); renderDictBars(); return; }
+  Voice.lastPartial = ''; Voice.h.partial?.('');
+  if (t === 'capture') { Voice.hush(); Review.hide(); }
+  ta.value = ''; Dict[t].reset(); ta.dispatchEvent(new Event('input', { bubbles: true })); autoGrow(ta);
+  if (t === 'detail') { if (aiTitle != null && tEl) { tEl.value = ''; idea.title = ''; delete idea.titleSrc; tEl.placeholder = 'Title (optional)'; autoGrow(tEl); } saveDetailText(true); }
+  const go = Voice.available() && !Voice.on;
+  if (go) { Voice.target = t; Voice.start(); } else if (Voice.on && Voice.target !== t) Voice.stop(); else if (!Voice.available()) ta.focus();
+  if (t === 'detail' && (go || listening)) Dict.detail.redo = S.openId;
+  const back = () => {
+    if (Voice.on && Voice.target === t && (t !== 'detail' || Dict.detail.ideaId === idea?.id)) { if (t === 'detail') Dict.detail.redo = null; Voice.target = null; Voice.stop(); } // words still on their way are dropped
+    if (t === 'detail' && S.openId !== idea?.id) { const j = S.ideas.get(idea?.id); if (j) { j.text = prev; if (aiTitle != null) { j.title = aiTitle; j.titleSrc = 'ai'; } putIdea(j); } return; }
+    const box = t === 'detail' ? $('#dText') : $('#capText'), tBox = $('#dTitle'); if (!box) return; // the page may have been drawn again since
+    box.value = prev; Dict[t].segs = box === ta ? prevSegs : []; box.dispatchEvent(new Event('input', { bubbles: true })); autoGrow(box);
+    if (t === 'detail') { if (aiTitle != null && tBox) { tBox.value = aiTitle; const j = S.ideas.get(idea.id); if (j) { j.title = aiTitle; j.titleSrc = 'ai'; } autoGrow(tBox); } saveDetailText(true); }
+    renderDictBars();
+  };
+  Dict[t].toast?.finish(true); // only the latest Start over can be undone
+  Dict[t].toast = Toast.show(go || listening ? 'Cleared. Listening again…' : 'Text cleared', { action: back });
+  renderDictBars();
+};
+// After a pause in dictation: Delete or Add now for a few seconds, then the idea saves by itself if neither is tapped
+const Review = {
+  on: false, held: false, until: 0, t: 0, tick: 0,
+  left() { return Math.max(1, Math.ceil((this.until - Date.now()) / 1000)); },
+  // words just came in: the choice comes back at the next pause, counting down to the save
+  arm(secs) {
+    clearTimeout(this.t); clearInterval(this.tick); this.t = this.tick = 0;
+    const was = this.on; this.on = false; this.held = false;
+    if (secs > 0) { this.until = Date.now() + secs * 1000; this.t = setTimeout(() => this.show(), Math.min(1500, secs * 400)); }
+    if (was) { renderDictBars(); renderCapHint(); }
+  },
+  show() {
+    this.t = 0; if (!$('#capText').value.trim()) return;
+    this.on = true; renderDictBars();
+    this.tick = setInterval(() => { const b = $('#capDict .cd b'); if (b) b.textContent = this.left(); }, 250);
+  },
+  hide() { const was = this.on; clearTimeout(this.t); clearInterval(this.tick); this.t = this.tick = 0; this.on = false; this.held = false; if (was) { renderDictBars(); renderCapHint(); } },
+  // typing in the box, or tapping into it to fix a word: nothing saves by itself until the next spoken words
+  hold() {
+    Voice.hush(); clearTimeout(kbQuiet); kbQuiet = 0; clearTimeout(this.t); clearInterval(this.tick); this.t = this.tick = 0;
+    if (!$('#capText').value.trim()) { this.hide(); return; }
+    this.on = true; this.held = true; renderDictBars(); renderCapHint();
+  }
+};
+// Puts the countdown back after an Undo, the same way a pause would
+function rearmAutoSave() {
+  if (!(autoSaveSecs() > 0) || !$('#capText').value.trim()) return;
+  if (Voice.on && Voice.target === 'capture') Voice.words(); else if (S.draft.kbVoice) kbArm();
+}
+ACT.dictAddNow = () => { Review.hide(); if (!savePendingIdea({ keepListening: true })) Toast.show('There’s nothing to add yet.'); };
+ACT.dictDelete = () => {
+  const ta = $('#capText'), prev = ta.value, prevSegs = Dict.capture.segs.slice();
+  Voice.hush(); clearTimeout(kbQuiet); kbQuiet = 0; Review.hide();
+  if (!prev.trim()) return;
+  Voice.lastPartial = ''; Voice.h.partial?.('');
+  ta.value = ''; Dict.capture.reset(); ta.dispatchEvent(new Event('input', { bubbles: true })); autoGrow(ta);
+  renderDictBars(); renderCapHint();
+  const listening = Voice.on && Voice.target === 'capture';
+  Dict.capture.toast?.finish(true);
+  Dict.capture.toast = Toast.show(listening ? 'Deleted. Still listening, so say it again.' : 'Deleted', { action: () => {
+    // anything said since goes after the restored words
+    const cur = ta.value, curSegs = Dict.capture.segs.slice();
+    ta.value = prev + (cur.trim() ? (/\s$/.test(prev) ? '' : ' ') + cur.replace(/^\s+/, '') : '');
+    Dict.capture.segs = [...prevSegs, ...curSegs]; ta.dispatchEvent(new Event('input', { bubbles: true })); autoGrow(ta);
+    rearmAutoSave(); renderDictBars();
+  } });
+};
 function renderCapHint() {
-  const b = $('#micBtn'); b.classList.toggle('off', !Voice.available());
-  $('#capHint').textContent = Voice.on ? 'Listening… tap the red button to stop.'
-    : (Voice.available() ? 'Tap the red mic to dictate. ' : 'Tip: your keyboard’s mic button works for dictation. ') + 'Photos can be pasted or dropped straight in.';
+  const b = $('#micBtn'); b.classList.toggle('off', !Voice.available() && !Voice.on);
+  const qs = +(S.settings.voiceAutoSave ?? 5);
+  $('#capHint').textContent = Review.held ? 'Not saving by itself while you fix it. Tap Add now when it’s right, or keep talking.'
+    : !Voice.on && Voice.note ? Voice.note
+    : Voice.on && Voice.target === 'capture' ? (Voice.live ? (qs > 0 ? `Listening… pause after each idea. It saves itself after ${qs} seconds unless you tap Delete.` : 'Listening… tap the red button to stop. If a phrase comes out wrong, tap Undo last phrase.') : 'Starting the microphone… tap the red button to cancel.')
+    : S.draft.kbVoice && qs > 0 ? `Keyboard dictation: pause after each idea. It saves itself after ${qs} seconds unless you tap Delete.`
+    : (Voice.kind === 'web' && !navigator.onLine ? 'Offline: tap the box, then your keyboard’s mic. ' : Voice.available() ? 'Tap the red mic to dictate. ' : onWindows() ? 'Tip: press the Windows key + H to dictate. ' : 'Tip: your keyboard’s mic button works for dictation. ') + 'Photos can be pasted or dropped straight in.';
+}
+// Saying or typing a category's name first ("Consciousness. I noticed…") files the idea there, no tapping needed
+function leadCategory(raw) {
+  const t = String(raw || '').replace(/^\s+/, ''); if (!t) return null;
+  const rx = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  let best = null;
+  for (const c of visibleCats()) {
+    const name = String(c.name || '').trim(); if (!name) continue;
+    const m = t.match(new RegExp('^(?:' + rx(name) + '|' + rx(name.replace(/s$/i, '')) + 's?)(?=$|[\\s.,:;!?…—–-])', 'i'));
+    if (m && (!best || m[0].length > best.len)) best = { cat: c.id, len: m[0].length };
+  }
+  if (!best) return null;
+  const after = t.slice(best.len), sep = after.match(/^\s*[.,:;!?…—–-]+\s*/);
+  return { cat: best.cat, rest: sep ? after.slice(sep[0].length) : after.replace(/^\s+/, ''), paused: !!sep };
+}
+// A newly spoken category wins over any chip tapped before it; a chip tapped after it wins over it
+function applyLeadCategory(d) {
+  const lead = leadCategory(d.text);
+  if (lead && lead.cat !== d.leadCat) { d.cat = lead.cat; d.catSrc = 'manual'; d.also = (d.also || []).filter(a => a !== lead.cat); persistDraft(); }
+  else if (!lead && d.leadCat && d.cat === d.leadCat && d.catSrc === 'manual') d.catSrc = null;
+  d.leadCat = lead ? lead.cat : null;
+  return lead;
 }
 const onDraftChange = debounce(() => {
   const d = S.draft, text = draftText();
+  applyLeadCategory(d);
   if (d.catSrc === 'ai' && Math.abs(text.length - (d.aiFor || '').length) > 60) d.catSrc = null;
   if (d.catSrc !== 'manual' && d.catSrc !== 'ai') { const s = suggestCategory(text); d.cat = s.cat; d.also = s.also; d.catSrc = s.cat ? 'keywords' : null; }
   d.linkSugg = text.trim().length > 14 ? similar(text, { cat: d.cat, k: 4 }).map(x => x.id) : [];
@@ -1831,7 +2150,7 @@ function renderCaptureSort() {
     + `<button type="button" class="chip" data-a="newCat">${ic('plus')}New</button>`;
   let why;
   if (!has) why = 'Start writing and a category is suggested as you go.';
-  else if (d.catSrc === 'manual') why = `You chose ${catById(d.cat).name}.`;
+  else if (d.catSrc === 'manual') why = d.leadCat === d.cat ? `It starts with “${catById(d.cat).name}”, so it’s filed there.` : `You chose ${catById(d.cat).name}.`;
   else if (d.catSrc === 'ai') why = `Sorted by ${aiName || 'AI'} into ${catById(d.cat).name}.`;
   else if (d.cat) why = `Suggested from keywords: ${catById(d.cat).name}. Tap a category to choose it.`;
   else why = 'No clear match yet. Pick a category, or save and ' + (aiName ? aiName + ' will sort it.' : 'it goes to your last-used one.');
@@ -1867,8 +2186,12 @@ ACT.draftAlsoRm = el => { S.draft.also = S.draft.also.filter(a => a !== el.datas
 ACT.draftLink = el => { const d = S.draft, id = el.dataset.id; d.links = d.links.includes(id) ? d.links.filter(x => x !== id) : [...d.links, id]; renderCaptureLinks(); persistDraft(); };
 ACT.draftPhotoRm = el => { const d = S.draft, p = d.photos.find(x => x.id === el.dataset.id); d.photos = d.photos.filter(x => x !== p); if (p?.url) URL.revokeObjectURL(p.url); renderCapturePhotos(); onDraftChange(); };
 ACT.mic = () => {
-  if (!Voice.available()) { Toast.show(IN_CLAUDE ? 'Dictation isn’t offered in this view. Your keyboard’s mic button works instead.' : 'This browser can’t dictate. Use your keyboard’s mic button, or type.'); $('#capText').focus(); return; }
-  Voice.toggle();
+  if (!Voice.available() && !Voice.on) { Toast.show(IN_CLAUDE ? 'Dictation isn’t offered in this window. ' + kbDictation() : 'This browser can’t dictate. Use your keyboard’s mic button, or type.'); $('#capText').focus(); return; }
+  if (Voice.on && Voice.target !== 'capture') { Voice.stop(); return; } // listening on an idea's page: just stop
+  Voice.target = 'capture';
+  // Hands-free: the red button means "done", so stop, let the last words land, then keep the idea
+  if ((Voice.on || Voice.want) && autoSaveSecs() > 0) { Review.hide(); Voice.stop().then(() => savePendingIdea()); return; }
+  Voice.toggle(); renderDictBars();
 };
 ACT.camera = () => $('#fCamera').click();
 ACT.gallery = () => $('#fGallery').click();
@@ -1900,10 +2223,14 @@ function applyPhotoRead(ideaId, photoId, r) {
   putIdea(i);
 }
 
-ACT.saveIdea = async () => {
-  if (Voice.on) await Voice.stop();
+ACT.saveIdea = async o => {
+  // Hands-free dictation saves each idea while it keeps listening for the next one
+  if (Voice.on && Voice.target === 'capture' && o?.keepListening !== true) await Voice.stop();
   const ta = $('#capText'); S.draft.text = ta.value;
-  const d = S.draft, text = d.text.trim();
+  const d = S.draft, lead = applyLeadCategory(d);
+  // The category word said first stays out of the idea when a pause follows it ("Consciousness. I noticed…")
+  if (lead && lead.paused && lead.rest.trim() && d.cat === lead.cat && d.catSrc === 'manual') d.text = lead.rest;
+  const text = d.text.trim();
   if (!text && !d.photos.length) { Toast.show('Write, say or add something first.'); ta.focus(); return; }
   let cat = d.cat, catSrc = d.catSrc;
   const photoCat = d.photos.map(p => p.read?.cat).find(Boolean);
@@ -1914,8 +2241,8 @@ ACT.saveIdea = async () => {
   if (!text && !title) title = d.photos.map(p => p.read?.title).find(Boolean) || '';
   const idea = makeIdea({ text, cat, catSrc, also: d.also, via: d.via, title });
   const drafts = d.photos.slice(), links = d.links.slice();
-  S.draft = freshDraft(); ta.value = ''; autoGrow(ta); LS.del('draft');
-  renderCapturePhotos(); renderCaptureSort(); renderCaptureLinks();
+  S.draft = freshDraft(); ta.value = ''; autoGrow(ta); LS.del('draft'); Dict.capture.reset(); Review.hide(); renderDictBars();
+  renderCapturePhotos(); renderCaptureSort(); renderCaptureLinks(); renderCapHint();
   putIdea(idea, { render: false });
   logAct('capture', { idea: idea.id, title: ideaTitle(idea), cat, via: idea.via });
   for (const l of links) linkIdeas(idea.id, l, { render: false });
@@ -2037,11 +2364,18 @@ ACT.selStatus = async () => {
 let detailCType = 'update';
 function openDetail(id) {
   const i = S.ideas.get(id); if (!i || i.deleted) return;
+  if (Voice.on && Voice.target === 'detail') Voice.stop();
+  Dict.detail.reset();
   S.openId = id; $('#sheet').hidden = false; $('#panel').innerHTML = ''; renderDetail(true); $('#panel').scrollTop = 0;
   setTimeout(() => $('#panel .phead button')?.focus({ preventScroll: true }), 40);
 }
-function closeDetail() { flushDetailEdits(); S.openId = null; $('#sheet').hidden = true; $('#panel').innerHTML = ''; }
+function closeDetail() { if (Voice.on && Voice.target === 'detail') Voice.stop(); flushDetailEdits(); Dict.detail.reset(); S.openId = null; $('#sheet').hidden = true; $('#panel').innerHTML = ''; }
 ACT.closeDetail = () => closeDetail();
+ACT.detMic = () => {
+  if (!Voice.available()) { Toast.show('Dictation isn’t offered here. Your keyboard’s mic button works instead.'); return; }
+  if (Voice.on && Voice.target !== 'detail') { Voice.stop(); return; }
+  Dict.detail.ideaId = S.openId; Voice.target = 'detail'; Voice.toggle(); renderDictBars();
+};
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && S.openId && !$('#dlgHost').children.length && $('#lb').hidden) closeDetail(); });
 
 function dpatch(sel, html) {
@@ -2055,6 +2389,12 @@ function fieldSaver(key, apply) {
   return detailSavers[key];
 }
 const refreshListsSoon = debounce(() => { renderView(); renderDetail(); }, 700);
+// Saves the idea text at once (dictation and Start over), instead of waiting for the typing pause.
+function saveDetailText(force = false) {
+  const id = S.openId, x = $('#dText'), i = id && S.ideas.get(id); if (!x || !i || i.deleted) return;
+  detailSavers.text?.cancel(); if (!force && x.value === (i.text || '')) return;
+  i.text = x.value; putIdea(i, { render: false }); logEdit(i); refreshListsSoon();
+}
 function flushDetailEdits() {
   const id = S.openId; if (!id) return;
   const t = $('#dTitle'), x = $('#dText'), a = $('#dApplyIn'); const i = S.ideas.get(id); if (!i || i.deleted) return;
@@ -2072,7 +2412,7 @@ function renderDetail(full = false) {
   if (!i || i.deleted) { closeDetail(); return; }
   if (full || !panel.firstElementChild) {
     panel.innerHTML = `<div class="phead" id="dHead"></div><div class="pbody">
-<div id="dMain"><div class="meta" id="dMeta" style="padding-top:14px"></div><label class="sr" for="dTitle">Title</label><textarea class="titlein" id="dTitle" rows="1"></textarea><label class="sr" for="dText">Idea</label><textarea class="textin" id="dText" rows="3" placeholder="Write the idea…"></textarea></div>
+<div id="dMain"><div class="meta" id="dMeta" style="padding-top:14px"></div><label class="sr" for="dTitle">Title</label><textarea class="titlein" id="dTitle" rows="1"></textarea><label class="sr" for="dText">Idea</label><textarea class="textin" id="dText" rows="3" placeholder="Write the idea…"></textarea><p class="interim" id="dInterim" hidden></p><div class="dictbar" id="dDict"></div></div>
 <div class="psec" id="dPhotos"></div>
 <div class="psec" id="dAlso"></div>
 <div class="psec"><h3>${ic('target')}Where to apply</h3><label class="sr" for="dApplyIn">Where to apply</label><textarea class="field" id="dApplyIn" placeholder="Where, when or with whom could this idea be put to work?"></textarea><div id="dApplyChips" style="margin-top:10px"></div></div>
@@ -2080,6 +2420,7 @@ function renderDetail(full = false) {
 <div class="psec" id="dLinks"></div>
 <div class="psec" id="dEnd"></div></div>`;
     const t = $('#dTitle'), x = $('#dText'), a = $('#dApplyIn'), c = $('#dCmtIn');
+    x.addEventListener('input', () => { if (Dict.detail.segs.length && Dict.detail.prune()) renderDictBars(); });
     t.addEventListener('input', () => { autoGrow(t); fieldSaver('title', (i, v) => { if (i.title === v) return false; i.title = v; delete i.titleSrc; return true; })(S.openId, t.value); });
     x.addEventListener('input', () => { autoGrow(x); fieldSaver('text', (i, v) => { if (i.text === v) return false; i.text = v; return true; })(S.openId, x.value); });
     a.addEventListener('input', () => fieldSaver('apply', (i, v) => { if (i.apply === v) return false; i.apply = v; return true; })(S.openId, a.value));
@@ -2088,6 +2429,7 @@ function renderDetail(full = false) {
     for (const el of [t, x, a]) el.addEventListener('blur', () => flushDetailEdits());
     t.value = i.title || ''; x.value = i.text || ''; a.value = i.apply || '';
     requestAnimationFrame(() => { autoGrow(t); autoGrow(x); });
+    renderDictBars();
   }
   const c = catById(i.cat);
   dpatch('#dHead', `<button type="button" class="ibtn ghost" data-a="closeDetail" aria-label="Close">${ic('chevl')}</button><button type="button" class="chip cat" style="${catStyle(c)}" data-a="pickCat" data-id="${esc(i.id)}" title="Change category"><i class="dot"></i>${esc(c.name)}${ic('chevd')}</button><span class="grow"></span>${pill(i)}<button type="button" class="ibtn ghost" data-a="ideaMenu" data-id="${esc(i.id)}" aria-label="More actions">${ic('dots')}</button>`);
@@ -2988,16 +3330,17 @@ ${IN_CLAUDE ? `<p class="muted" style="margin-bottom:10px">${AI.claude ? 'Claude
 <label class="lbl" for="gemKey">Gemini API key</label><div class="row"><input class="field" id="gemKey" type="password" autocomplete="off" spellcheck="false" placeholder="AIza…" value="${esc(gkey)}" style="flex:1;min-width:200px"><button type="button" class="btn sm" data-a="gemSave">Save key</button>${gkey ? '<button type="button" class="btn sm ghost danger" data-a="gemClear">Remove</button>' : ''}</div>
 <label class="lbl" for="gemModel" style="margin-top:12px">Model</label><div class="row"><input class="field" id="gemModel" list="gemModels" value="${esc(S.settings.gemini?.model || 'gemini-3.5-flash-lite')}" style="flex:1;min-width:200px"><datalist id="gemModels"></datalist><button type="button" class="btn sm" data-a="gemModels" ${gkey ? '' : 'disabled'}>Load models</button><button type="button" class="btn sm" data-a="gemTest" ${gkey ? '' : 'disabled'}>Test</button></div><p class="small" id="gemMsg" style="margin-top:6px">Get a key at aistudio.google.com. Flash-Lite models are fast and cheap for sorting.</p>`}
 <div style="margin-top:12px"><label class="switch"><input type="checkbox" id="aiSort" ${S.settings.ai?.sort !== false ? 'checked' : ''}><span>Sort new ideas with AI${prov ? '' : ' (when available)'}</span></label><label class="switch"><input type="checkbox" id="aiPhotos" ${S.settings.ai?.photos !== false ? 'checked' : ''}><span>Read photos with AI (text and a plain-English summary)</span></label></div></div>
-<div class="card sec"><h3 class="h3">${ic('mic')} Voice</h3><p class="muted" style="margin-bottom:10px">${Voice.kind === 'claude' ? 'Dictation runs through Claude in this view.' : Voice.kind === 'web' ? 'Dictation uses this browser’s speech recognition.' : 'This view can’t dictate, but your keyboard’s mic button works in the capture box.'}</p>${!IN_CLAUDE ? `<label class="lbl" for="voiceLang">Dictation language</label><select class="field" id="voiceLang" style="max-width:320px">${VOICE_LANGS.map(([v, l]) => `<option value="${v}" ${S.settings.voiceLang === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>` : ''}</div>
+<div class="card sec"><h3 class="h3">${ic('mic')} Voice</h3><p class="muted" style="margin-bottom:10px">${Voice.kind === 'claude' ? 'Dictation runs through Claude in this view.' : Voice.kind === 'web' ? 'The red mic uses this browser’s speech recognition, which needs an internet connection. Offline, use your keyboard’s mic.' : 'This view can’t dictate, but your keyboard’s mic button works in the capture box.'}</p><label class="lbl" for="voiceAuto">After a pause in dictation (red mic or keyboard mic), save the idea unless you tap Delete</label><select class="field" id="voiceAuto" style="max-width:320px;margin-bottom:12px">${[[0, 'Off: I’ll tap Save'], [3, 'After 3 seconds'], [5, 'After 5 seconds'], [8, 'After 8 seconds'], [12, 'After 12 seconds']].map(([v, l]) => `<option value="${v}" ${+(S.settings.voiceAutoSave ?? 5) === v ? 'selected' : ''}>${l}</option>`).join('')}</select>${!IN_CLAUDE ? `<label class="lbl" for="voiceLang">Dictation language</label><select class="field" id="voiceLang" style="max-width:320px">${VOICE_LANGS.map(([v, l]) => `<option value="${v}" ${S.settings.voiceLang === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>` : ''}</div>
 <div class="card sec"><div class="row" style="margin-bottom:4px"><h3 class="h3" style="margin:0">Categories</h3><span class="grow"></span><button type="button" class="btn sm" data-a="newCat">${ic('plus')}New category</button></div><p class="small">Keywords drive sorting when AI is off. Ideasbook also learns from the categories you pick.</p>
-${S.settings.categories.filter(c => !c.deleted).map(c => `<div class="catedit" style="${catStyle(c)}"><button type="button" class="sw" data-a="catColor" data-id="${esc(c.id)}" aria-label="Colour for ${esc(c.name)}">${catIcon(c)}</button><div style="min-width:0"><label class="sr" for="cn-${esc(c.id)}">Name</label><input class="field" id="cn-${esc(c.id)}" data-catname="${esc(c.id)}" value="${esc(c.name)}" style="font-weight:600;margin-bottom:8px"><label class="sr" for="ck-${esc(c.id)}">Keywords</label><textarea class="field" id="ck-${esc(c.id)}" data-catkw="${esc(c.id)}" placeholder="Keywords, separated by commas">${esc(c.kw || '')}</textarea><p class="small" style="margin-top:4px">${plural(liveIdeas().filter(i => i.cat === c.id).length, 'idea')}${c.hidden ? ' · hidden from capture and filters' : ''}</p></div><div class="list" style="gap:6px">${c.builtin ? `<button type="button" class="btn sm ghost" data-a="catHide" data-id="${esc(c.id)}">${c.hidden ? 'Show' : 'Hide'}</button>` : `<button type="button" class="btn sm ghost danger" data-a="catDel" data-id="${esc(c.id)}">Delete</button>`}</div></div>`).join('')}</div>
+${S.settings.categories.filter(c => !c.deleted).map(c => `<div class="catedit" style="${catStyle(c)}"><button type="button" class="sw" data-a="catColor" data-id="${esc(c.id)}" aria-label="Colour for ${esc(c.name)}">${catIcon(c)}</button><div style="min-width:0"><label class="sr" for="cn-${esc(c.id)}">Name</label><input class="field" id="cn-${esc(c.id)}" data-catname="${esc(c.id)}" value="${esc(c.name)}" style="font-weight:600;margin-bottom:8px"><label class="sr" for="ck-${esc(c.id)}">Keywords</label><textarea class="field" id="ck-${esc(c.id)}" data-catkw="${esc(c.id)}" placeholder="Keywords, separated by commas">${esc(c.kw || '')}</textarea><p class="small" style="margin-top:4px">${plural(liveIdeas().filter(i => i.cat === c.id).length, 'idea')}${c.hidden ? ' · hidden from capture and filters' : ''}</p></div><div class="list" style="gap:6px"><button type="button" class="btn sm ghost" data-a="catHide" data-id="${esc(c.id)}">${c.hidden ? 'Show' : 'Hide'}</button>${!c.builtin && !catInUse(c.id) ? `<button type="button" class="btn sm ghost danger" data-a="catDel" data-id="${esc(c.id)}">Delete</button>` : ''}</div></div>`).join('')}</div>
 ${!IN_CLAUDE ? `<div class="card sec"><h3 class="h3">${ic('phone')} Install</h3><p class="muted" style="margin-bottom:10px">Ideasbook is a single-file web app. Host this file anywhere with https (GitHub Pages, Netlify Drop, your own site) and install it to your home screen.</p><div class="row">${installEvt ? `<button type="button" class="btn primary sm" data-a="install">${ic('download')}Install Ideasbook</button>` : `<span class="small">${/iPhone|iPad/.test(navigator.userAgent) ? 'In Safari: Share → Add to Home Screen.' : 'Use your browser’s “Install app” or “Add to Home screen” menu item.'}</span>`}</div><p class="small" style="margin-top:12px">For full offline start-up, put <b>sw.js</b> next to the HTML file. <a href="#" data-a="swKit">Get sw.js</a></p></div>` : ''}
-<div class="card sec"><h3 class="h3">Data</h3><div class="row"><button type="button" class="btn sm" data-a="go" data-v="share">${ic('download')}Backups and sync packs</button><button type="button" class="btn sm ghost danger" data-a="wipe">Erase everything…</button></div><p class="small" style="margin-top:10px">Ideasbook ${esc(APP_VERSION)} · ${esc(liveIdeas().length + ' ideas')} · device ${esc(DEVICE.name)}</p></div>`;
+<div class="card sec"><h3 class="h3">Data</h3><div class="row"><button type="button" class="btn sm" data-a="go" data-v="share">${ic('download')}Backups and sync packs</button></div><p class="small" style="margin-top:10px">Ideasbook ${esc(APP_VERSION)} · ${esc(liveIdeas().length + ' ideas')} · device ${esc(DEVICE.name)}</p></div>`;
   for (const el of $$('[data-catname]', body)) el.addEventListener('change', () => { const c = S.settings.categories.find(x => x.id === el.dataset.catname); const v = el.value.trim(); if (c && v && v !== c.name) { c.name = v.slice(0, 40); saveSettings(); refresh(); } });
   for (const el of $$('[data-catkw]', body)) el.addEventListener('change', () => { const c = S.settings.categories.find(x => x.id === el.dataset.catkw); if (c) { c.kw = el.value; saveSettings(); } });
   $('#aiSort')?.addEventListener('change', e => { S.settings.ai = { ...S.settings.ai, sort: e.target.checked }; saveSettings(); });
   $('#aiPhotos')?.addEventListener('change', e => { S.settings.ai = { ...S.settings.ai, photos: e.target.checked }; saveSettings(); });
   $('#voiceLang')?.addEventListener('change', e => { S.settings.voiceLang = e.target.value; saveSettings(); });
+  $('#voiceAuto')?.addEventListener('change', e => { S.settings.voiceAutoSave = +e.target.value; saveSettings(); renderCapHint(); });
   $('#gemModel')?.addEventListener('change', e => { S.settings.gemini = { ...S.settings.gemini, model: e.target.value.trim() || 'gemini-3.5-flash-lite' }; saveSettings(); });
   if (navigator.storage?.estimate) navigator.storage.estimate().then(est => { const el = $('#storeEst'); if (el && est?.usage != null) el.textContent = `Using about ${(est.usage / 1048576).toFixed(1)} MB${est.quota ? ' of ' + Math.round(est.quota / 1048576) + ' MB available' : ''}.`; }).catch(() => {});
 }
@@ -3009,9 +3352,14 @@ ACT.gemModels = async () => { const msg = $('#gemMsg'); msg.textContent = 'Loadi
 ACT.gemTest = async () => { const msg = $('#gemMsg'); msg.textContent = 'Testing…'; try { const r = await aiCategorize('Walk 20 minutes after lunch every day to keep my energy up.'); msg.textContent = `Works. A test idea was sorted into ${catById(r.cat).name}.`; } catch (e) { msg.textContent = 'Test failed: ' + (e?.message || e); } };
 ACT.install = async () => { if (!installEvt) return; installEvt.prompt(); try { await installEvt.userChoice; } catch {} installEvt = null; renderPrefs(); };
 ACT.swKit = () => Files.save('sw.js', SW_SOURCE, 'text/javascript');
+// A category that holds any idea (as its main or an extra category) can only be hidden, never deleted
+function catInUse(id) { return liveIdeas().some(i => i.cat === id || (i.also || []).includes(id)); }
 ACT.catHide = el => { const c = S.settings.categories.find(x => x.id === el.dataset.id); if (!c) return; if (!c.hidden && visibleCats().length <= 1) { Toast.show('Keep at least one category visible.'); return; } c.hidden = !c.hidden; saveSettings(); refresh(); };
 ACT.catDel = async el => {
-  const c = S.settings.categories.find(x => x.id === el.dataset.id); if (!c) return; const ideas = liveIdeas().filter(i => i.cat === c.id), others = visibleCats().filter(x => x.id !== c.id);
+  const c = S.settings.categories.find(x => x.id === el.dataset.id); if (!c) return;
+  if (c.builtin) return;
+  if (catInUse(c.id)) { Toast.show(`“${c.name}” has ideas in it, so it can only be hidden.`); renderPrefs(); return; }
+  const ideas = liveIdeas().filter(i => i.cat === c.id), others = visibleCats().filter(x => x.id !== c.id);
   if (!others.length) { Toast.show('Keep at least one category.'); return; }
   const sid = uid('mv');
   const to = await Dlg.open({ title: `Delete “${c.name}”?`, body: ideas.length ? `<p class="muted" style="margin-bottom:10px">Move its ${plural(ideas.length, 'idea')} to:</p><select class="field" id="${sid}">${others.map(x => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('')}</select>` : '<p class="muted">It has no ideas.</p>', actions: [{ label: 'Cancel', value: null, ghost: true }, { label: 'Delete', danger: true, value: w => $('#' + sid, w)?.value || others[0].id }], dismiss: null });
@@ -3037,18 +3385,6 @@ async function newCategoryDialog() {
   saveSettings(); refresh(); Toast.show(`Added ${v.name}`); return id;
 }
 ACT.newCat = async () => { const id = await newCategoryDialog(); if (id && S.view === 'capture') { S.draft.cat = id; S.draft.catSrc = 'manual'; renderCaptureSort(); } };
-ACT.wipe = async () => {
-  const sid = uid('w');
-  const ok = await Dlg.open({ title: 'Erase everything?', body: `<p class="muted" style="margin-bottom:10px">This removes every idea, photo, compilation and setting${Store.kind() === 'claude' ? ' from your Claude-saved Ideasbook' : ' from this browser'}. It can’t be undone. Type <b>ERASE</b> to confirm.</p><input class="field" id="${sid}" autocomplete="off">`, actions: [{ label: 'Cancel', value: false, ghost: true }, { label: 'Erase', danger: true, value: w => $('#' + sid, w).value.trim() === 'ERASE' ? true : undefined }], dismiss: false });
-  if (!ok) return;
-  for (const i of [...S.ideas.values()]) { if (!i.deleted) { for (const p of i.photos || []) Store.delPhoto(p.ref); const t = touch({ id: i.id, deleted: true, createdAt: i.createdAt, updatedAt: i.updatedAt }); S.ideas.set(i.id, t); Store.putIdea(t); } }
-  for (const c of [...S.comps.values()]) if (!c.deleted) { c.deleted = true; putComp(c); }
-  if (Store.kind() === 'local') { try { await Store.a.clearAll(); } catch {} }
-  if (Store.kind() === 'claude') for (const d of [...Store.a.days.keys()]) { Store.a.days.set(d, []); Store.a.write(Store.a.actCol.doc(d), { day: d, events: [] }); }
-  const keep = { devices: S.settings.devices }; S.settings = { ...defaultSettings(), ...keep }; touch(S.settings); Store.putSettings(S.settings);
-  S.activity = []; S.actIds.clear(); S.checked.clear(); LS.del('draft');
-  refresh(); Toast.show('Everything erased');
-};
 const SW_SOURCE = `// Ideasbook offline helper: put this file next to the Ideasbook HTML file.
 const CACHE = 'ideasbook-v1';
 self.addEventListener('install', e => { self.skipWaiting(); });
@@ -3121,7 +3457,7 @@ async function bootClaude() {
   if (db && id) {
     try { assets = await withTimeout(C.use('assets'), 10000); } catch {}
     const st = new ClaudeStore(db, id, assets); Store.use(st);
-    const ok = await st.load(applyStoreMsg);
+    const ok = await st.load(applyStoreMsg); st.flush();
     if (!ok) { staleNote = true; Sync.stale = true; setBanner('Still reaching your saved ideas, so this may be out of date for a moment.'); }
   } else {
     const ls = await LocalStore.open(); Store.use(ls || new MemoryStore()); await Store.a.load(applyStoreMsg);
@@ -3145,9 +3481,11 @@ function setupPWA() {
     const manifest = { name: 'Ideasbook', short_name: 'Ideasbook', description: 'Capture, sort, link and apply your ideas.', id: new URL(base).pathname, start_url: base, scope: new URL('./', base).href, display: 'standalone', background_color: '#fffdfa', theme_color: '#ffc83d',
       icons: [{ src: appIcon(192), sizes: '192x192', type: 'image/png' }, { src: appIcon(512), sizes: '512x512', type: 'image/png' }, { src: appIcon(512, true), sizes: '512x512', type: 'image/png', purpose: 'maskable' }] };
     const add = (rel, href) => { const l = document.createElement('link'); l.rel = rel; l.href = href; document.head.append(l); };
-    if (!$('link[rel=manifest]')) add('manifest', URL.createObjectURL(new Blob([JSON.stringify(manifest)], { type: 'application/manifest+json' })));
-    if (!$('link[rel=apple-touch-icon]')) add('apple-touch-icon', appIcon(180));
-    if (!$('link[rel=icon]')) add('icon', appIcon(64));
+    // The offline kit ships a real manifest and icon files, which Android needs for a proper app icon; otherwise build them here
+    if (!document.querySelector('link[rel=manifest]')) {
+      add('manifest', URL.createObjectURL(new Blob([JSON.stringify(manifest)], { type: 'application/manifest+json' })));
+      add('apple-touch-icon', appIcon(180)); add('icon', appIcon(64));
+    }
     if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost'))
       fetch('sw.js', { method: 'HEAD', cache: 'no-store' }).then(r => { if (r.ok && /javascript/.test(r.headers.get('content-type') || '')) navigator.serviceWorker.register('sw.js').catch(() => {}); }).catch(() => {});
   } catch (e) { console.warn('pwa', e); }
