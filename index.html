@@ -1553,7 +1553,7 @@ const Voice = {
   init() { if (!IN_CLAUDE && (window.SpeechRecognition || window.webkitSpeechRecognition)) this.kind = 'web'; },
   // Every burst of words restarts the quiet timer; when it runs out, the capture box decides whether to save
   words() {
-    clearTimeout(this.qt); this.qt = 0;
+    clearTimeout(this.qt); this.qt = 0; this.lastWordAt = Date.now();
     const secs = +(S.settings.voiceAutoSave ?? 5), cap = this.on && this.target === 'capture' && secs > 0;
     if (cap) this.qt = setTimeout(() => { this.qt = 0; if (this.on) this.h.quiet?.(); }, secs * 1000);
     this.h.words?.(cap ? secs : 0);
@@ -2037,6 +2037,15 @@ function initCapture() {
       if (on) Voice.note = '';
       else if (reason === 'hidden' || reason === 'time_limit') Voice.note = (reason === 'hidden' ? 'Dictation stopped when the screen went off or you left the page. ' : 'Dictation stopped after a long stretch. ') + carry;
       if (Voice.note && !cut) Toast.show(Voice.note, { ms: 8000 }); // with Carry on showing, the bar and hint say it
+      // When dictation ends without a tap after words were heard, the Activity Trail records why and after how long
+      if (on) Voice.startedAt = Date.now();
+      else {
+        if (reason && Voice.startedAt && Voice.lastWordAt > Voice.startedAt) {
+          const now = Date.now(), i = cut ? S.ideas.get(S.lastSaved) : Voice.target === 'detail' ? S.ideas.get(Dict.detail.ideaId) : null;
+          logAct('dictstop', { reason: String(reason).slice(0, 40), secs: Math.round((now - Voice.startedAt) / 1000), quiet: Math.round((now - Voice.lastWordAt) / 1000), page: document.visibilityState, ...(i ? { idea: i.id, title: ideaTitle(i), cat: i.cat } : {}) });
+        }
+        Voice.startedAt = 0;
+      }
       if (!on && Voice.target === 'detail' && Dict.detail.redo) finishRedo();
       renderCapHint(); renderDictBars();
     }
@@ -2816,14 +2825,19 @@ function evText(e) {
     case 'export': return `Exported ${q(e.title)} as ${esc(e.format || 'a file')}`;
     case 'pack': return `Made a ${e.scope === 'sync file' ? 'sync file' : esc(e.scope || '') + ' sync pack'} with ${plural(e.n || 0, 'idea')}`;
     case 'compile': return `${esc(e.detail || 'Updated')} compilation ${q(e.title)}`;
+    case 'dictstop': {
+      const why = { hidden: 'the screen went off or the page was left', viewer_stopped: 'Claude’s own Stop was used', time_limit: 'it reached the time limit', network: 'the connection dropped', no_answer: 'the microphone didn’t answer' }[e.reason] || `Claude’s dictation ended (${esc(e.reason)})`;
+      const m = Math.floor((e.secs || 0) / 60), s = (e.secs || 0) % 60, took = m ? `${m} min ${s} s` : `${s} s`;
+      return `Dictation stopped by itself after ${took}: ${why}${e.quiet > 4 ? ` (${e.quiet} s after the last words)` : ''}${e.title ? ` · kept ${q(e.title)}` : ''}`;
+    }
     default: return esc(e.type);
   }
 }
-const EV_ICON = { capture: 'bulb', status: 'flag', comment: 'msg', link: 'link', unlink: 'unlink', photo: 'image', category: 'map', edit: 'pencil', delete: 'trash', restore: 'undo', import: 'download', export: 'upload', pack: 'phone', compile: 'book' };
+const EV_ICON = { dictstop: 'mic', capture: 'bulb', status: 'flag', comment: 'msg', link: 'link', unlink: 'unlink', photo: 'image', category: 'map', edit: 'pencil', delete: 'trash', restore: 'undo', import: 'download', export: 'upload', pack: 'phone', compile: 'book' };
 function renderTrail() {
   const t = S.trail.type;
   $('#trFilters').innerHTML = TRAIL_TYPES.map(([id, l]) => `<button type="button" class="chip" aria-pressed="${t === id}" data-a="trType" data-id="${id}">${esc(l)}</button>`).join('');
-  const evs = S.activity.filter(e => t === 'all' || e.type === t || (t === 'other' && TRAIL_OTHER.has(e.type)) || (t === 'link' && e.type === 'unlink'));
+  const evs = S.activity.filter(e => t === 'all' || e.type === t || (t === 'other' && TRAIL_OTHER.has(e.type)) || (t === 'link' && e.type === 'unlink') || (t === 'capture' && e.type === 'dictstop'));
   if (!evs.length) { $('#trList').innerHTML = `<div class="empty"><h4>${S.activity.length ? 'Nothing of this kind yet' : 'Your trail starts with your first idea'}</h4><p>Captures, status changes, work-trail notes, links and exports all land here with their time.</p></div>`; return; }
   const shown = evs.slice(0, S.trail.limit); let html = '', day = '';
   for (const e of shown) {
