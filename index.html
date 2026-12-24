@@ -204,6 +204,11 @@ select.field{appearance:none;-webkit-appearance:none;background-image:linear-gra
 @keyframes blink{50%{opacity:.25}}
 .cd{font-size:14px;font-weight:600;color:var(--ink2,inherit);margin-right:4px}
 .cd b{font-variant-numeric:tabular-nums}
+.tidyline{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;padding:6px 0 0}
+.tidyline .small{display:inline-flex;align-items:center;gap:6px;margin:0}
+.tidyline .small svg{width:14px;height:14px;flex:none}
+.rawbox{flex-basis:100%;margin-top:6px;padding:12px 14px;border-radius:14px;background:var(--soft,rgba(127,127,127,.08))}
+.rawtext{white-space:pre-wrap;font-size:15px;line-height:1.5;color:var(--ink2,inherit);margin-bottom:8px;max-height:40vh;overflow:auto}
 .captools{display:flex;align-items:center;gap:8px;padding-top:10px;border-top:1px solid var(--rule)}
 .mic{width:56px;height:56px;border-radius:50%;background:var(--accent);color:#fff;display:grid;place-items:center;flex:none;box-shadow:0 4px 14px rgba(224,69,43,.35)}
 .mic .ic{width:26px;height:26px}
@@ -1460,6 +1465,19 @@ const AI = {
       return await withTimeout(gemini(parts), timeout);
     } catch (e) { this.fail(e); throw e; }
   },
+  // Written text back (tidying dictation); a cut-off answer counts as no answer. Writing needs more than the quick model.
+  async text(prompt, { tier = 'default', timeout = 120000 } = {}) {
+    const p = this.provider();
+    if (!p) throw Object.assign(new Error('AI is off'), { code: 'no_ai' });
+    try {
+      if (p === 'claude') {
+        const r = await withTimeout(this.claude(prompt, { modelTier: tier }), timeout);
+        if (!r || typeof r.text !== 'string' || r.truncated) throw new Error('Incomplete answer');
+        return r.text;
+      }
+      return await withTimeout(gemini([{ text: prompt }], { json: false }), timeout);
+    } catch (e) { this.fail(e); throw e; }
+  },
   fail(e) {
     const c = e?.code; this.lastError = e?.message || String(e);
     if (c === 'not_granted') { this.claude = null; Toast.show('Claude wasn’t allowed for this page, so sorting uses keywords.'); refreshAIBits(); }
@@ -1467,16 +1485,57 @@ const AI = {
     else if (c === 'bad_key') { Toast.show('Gemini refused the key or model: ' + short(this.lastError, 90)); }
   }
 };
-async function gemini(parts) {
+async function gemini(parts, { json = true } = {}) {
   const key = LS.get('gemkey', ''); const model = String(S.settings.gemini?.model || 'gemini-3.5-flash-lite').replace(/^models\//, '').trim();
   const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-    body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: { responseMimeType: 'application/json' } })
+    body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: json ? { responseMimeType: 'application/json' } : {} })
   });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw Object.assign(new Error(j?.error?.message || ('Gemini error ' + r.status)), { code: r.status === 429 ? 'rate_limited' : (r.status === 400 || r.status === 401 || r.status === 403 || r.status === 404) ? 'bad_key' : 'gemini' });
   const text = (j.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('');
+  if (!json) { if (j.candidates?.[0]?.finishReason === 'MAX_TOKENS') throw new Error('Incomplete answer'); return text; }
   return parseLooseJSON(text);
+}
+// ---- Tidying dictation: from what was said to what was meant ----
+// Basic tidy, no AI needed: spoken fillers, cut-off words and stutters go, spacing and capitals are fixed
+const FILLER = /(^|[\s(“"'])(?:[Uu]h+m*|[Uu]m+|[Ee]rm+|[Ee]r+|[Aa]h+|[Hh]m+|[Mm]m+)(?=[\s,.;:!?…)”"']|$)[,…]?/g;
+function localTidy(t) {
+  let s = String(t || '').replace(/\r/g, '');
+  s = s.replace(/(^|\s)[A-Za-z]{1,3}-(?=\s)/g, '$1');                       // "a s- stop work order"
+  for (let k = 0; k < 2; k++) s = s.replace(FILLER, '$1');                  // "uh, uh," needs two passes
+  s = s.replace(/\b([A-Za-z]+)(?:[ ,]+\1\b)+/gi, (m, w) => /^(had|that)$/i.test(w) && m.split(/[ ,]+/).length === 2 ? m : w); // "they they they"
+  s = s.replace(/[ \t]+/g, ' ').replace(/ +([,.;:!?…])/g, '$1').replace(/([,;:])(?:\s*[,;:])+/g, '$1')
+    .replace(/,(\s*[.!?…])/g, '$1').replace(/([.!?…])\s*,/g, '$1').replace(/(^|\n)\s*[,;:.]\s*/g, '$1');
+  s = s.trim().replace(/(^|[.!?…]\s+|\n\s*)([a-z])/g, (m, a, b) => a + b.toUpperCase());
+  return s.replace(/ *\n */g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+const tidyPrompt = said => `You turn a voice dictation into clean written notes for the person who said it.
+
+Rewrite the dictation between the tags so it reads well:
+- Leave out fillers and hesitations (uh, um, er, ah, "you know", "what do you call it"), stutters, repeated words and false starts.
+- Where the speaker corrects themselves ("oh no, it's not", "sorry, I mean"), keep only what they meant in the end.
+- Write complete, well-formed sentences in the order things were said, with correct grammar, punctuation and capitals. Start a new paragraph where the topic changes.
+- Keep every fact: names, companies, places, numbers, amounts, currencies, dates and durations. Keep the speaker's opinions and doubts ("I think…"). Don't summarise, drop content, add anything or guess. Leave words you can't make sense of as they are.
+- Keep the speaker's point of view and the language they spoke.
+Reply with the rewritten text only: no title, no introduction, no quotation marks, no Markdown.
+
+<dictation>
+${said}
+</dictation>`;
+function cleanAIText(t) {
+  let s = String(t || '').trim().replace(/^```[a-z]*\s*/i, '').replace(/```\s*$/, '').trim();
+  s = s.replace(/^(?:here(?:'s| is)[^\n]*:\s*\n)/i, '').replace(/^<\/?dictation>\s*|\s*<\/?dictation>$/g, '');
+  if (/^["“].*["”]$/s.test(s)) s = s.slice(1, -1);
+  return s.replace(/\r/g, '').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+// A rewrite is only used if it is about as long as what was said and keeps (almost) all its numbers
+function tidyLooksRight(said, out) {
+  if (!out || out.length < 2) return false;
+  const r = out.length / Math.max(1, localTidy(said).length); if (r < 0.45 || r > 1.6) return false;
+  const nums = s => new Set((s.match(/\d+(?:[.,]\d+)*/g) || []).map(n => n.replace(/,/g, '')));
+  const want = [...nums(said)], got = nums(out);
+  return want.filter(n => !got.has(n) && !out.includes(n)).length <= Math.floor(want.length / 4);
 }
 async function geminiModels() {
   const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', { headers: { 'x-goog-api-key': LS.get('gemkey', '') } });
@@ -2046,7 +2105,10 @@ function initCapture() {
         }
         Voice.startedAt = 0;
       }
-      if (!on && Voice.target === 'detail' && Dict.detail.redo) finishRedo();
+      if (!on && Voice.target === 'detail') {
+        const said = Dict.detail.segs.map(x => x.text).join(' ').trim();
+        if (Dict.detail.redo) finishRedo(said); else if (said) tidyAfterDictation(Dict.detail.ideaId, said, false);
+      }
       renderCapHint(); renderDictBars();
     }
   };
@@ -2060,12 +2122,46 @@ const Dict = {
     onChange: () => saveDetailText()
   })
 };
-// After "Start over" on an idea's page, once the new dictation ends, sort and title it again as a new idea would be.
-function finishRedo() {
+// After "Start over" on an idea's page, once the new dictation ends: tidy it, then sort and title it again as a new idea would be.
+function finishRedo(said) {
   const id = Dict.detail.redo; Dict.detail.redo = null; if (!id) return;
   if (S.openId === id) flushDetailEdits();
   const i = S.ideas.get(id); if (!i || i.deleted || !(i.text || '').trim()) return;
-  if (AI.provider() && S.settings.ai?.sort !== false) refineWithAI(id, false).then(() => { if (S.openId === id) renderDetail(); });
+  const t = said ? tidyAfterDictation(id, said, true) : Promise.resolve(false);
+  if (AI.provider() && S.settings.ai?.sort !== false) t.then(() => refineWithAI(id, false)).then(() => { if (S.openId === id) renderDetail(); });
+}
+// Words dictated on an idea's page get the same tidying as a new note; what was said is kept alongside
+function tidyAfterDictation(id, said, redo) {
+  const i = S.ideas.get(id); if (!i || i.deleted || S.settings.ai?.tidy === false) return Promise.resolve(false);
+  if (S.openId === id) flushDetailEdits();
+  if (redo) i.raw = said;                                   // Start over: this is now the whole note
+  else i.raw = i.raw ? (i.raw + ' ' + said).trim() : i.text; // added to the end: the rest was said before
+  i.text = localTidy(i.text) || i.text; i.tidy = i.tidy === 'ai' ? 'ai' : 'basic'; putIdea(i);
+  if (S.openId === id) renderDetail();
+  return AI.provider() ? tidyIdea(id, { from: redo ? 'raw' : 'text' }) : Promise.resolve(false);
+}
+// The AI rewrite: fillers and false starts out, corrections applied, full sentences; facts and numbers kept
+const Tidying = new Set();
+async function tidyIdea(id, { from = 'raw', loud = false } = {}) {
+  const i = S.ideas.get(id); if (!i || i.deleted) return false;
+  const src = from === 'raw' && i.raw ? i.raw : i.text; if (!(src || '').trim()) return false;
+  const before = i.text;
+  Tidying.add(id); if (S.openId === id) renderTidyBits();
+  try {
+    const out = cleanAIText(await AI.text(tidyPrompt(src)));
+    if (!tidyLooksRight(src, out)) throw Object.assign(new Error('The rewrite didn’t keep everything that was said'), { code: 'mismatch' });
+    const j = S.ideas.get(id); if (!j || j.deleted) return false;
+    if (j.text !== before) { if (loud) Toast.show('The note changed while it was being tidied, so your version was kept.'); return false; }
+    if (!j.raw) j.raw = src;
+    const prev = { text: j.text, tidy: j.tidy };
+    j.text = out; j.tidy = 'ai'; putIdea(j);
+    if (S.openId === id) renderDetail();
+    if (loud) Toast.show(`${AI.name()} tidied the wording`, { action: () => { const k = S.ideas.get(id); if (k) { k.text = prev.text; k.tidy = prev.tidy; putIdea(k); if (S.openId === id) renderDetail(); } } });
+    return true;
+  } catch (e) {
+    if (loud) Toast.show(e?.code === 'no_ai' ? 'Rewriting needs Claude, or a Gemini key in Settings. The ums and repeats are gone.' : e?.code === 'mismatch' ? 'The rewrite left something out, so it wasn’t used. Try again.' : 'It couldn’t be tidied just now. Try again in a moment.');
+    return false;
+  } finally { Tidying.delete(id); if (S.openId === id) renderTidyBits(); }
 }
 function dictBarHTML(t) {
   const on = Voice.on && Voice.target === t, n = Dict[t].segs.length, can = Voice.available();
@@ -2298,7 +2394,9 @@ ACT.saveIdea = async o => {
   let title = '';
   if (catSrc === 'ai' && d.aiTitle && (text.length > 90 || !text)) title = d.aiTitle;
   if (!text && !title) title = d.photos.map(p => p.read?.title).find(Boolean) || '';
-  const idea = makeIdea({ text, cat, catSrc, also: d.also, via: d.via, title }); S.lastSaved = idea.id;
+  const tidy = d.via === 'voice' && !!text && S.settings.ai?.tidy !== false;
+  const idea = makeIdea({ text: tidy ? localTidy(text) || text : text, cat, catSrc, also: d.also, via: d.via, title }); S.lastSaved = idea.id;
+  if (tidy) { idea.raw = text; idea.tidy = 'basic'; } // what was said is kept, word for word
   const drafts = d.photos.slice(), links = d.links.slice();
   S.draft = freshDraft(); ta.value = ''; autoGrow(ta); LS.del('draft'); Dict.capture.reset(); Review.hide(); renderDictBars();
   if (!Voice.on) KeepAwake.off();
@@ -2310,7 +2408,9 @@ ACT.saveIdea = async o => {
   if (S.settings.lastCat !== cat) { S.settings.lastCat = cat; saveSettings(); }
   refresh();
   Toast.show(`Saved to ${catById(cat).name}${catSrc === 'default' ? ' (change it any time)' : ''}`, { action: () => openDetail(idea.id), actionLabel: 'Open' });
-  if (AI.provider() && S.settings.ai?.sort !== false && catSrc !== 'ai' && (text || drafts.length)) refineWithAI(idea.id, catSrc === 'manual', drafts.length ? Promise.all(drafts.map(p => p.readP)) : null);
+  // the rewrite comes first, so sorting and the title work from the tidied words
+  const tidyP = tidy && AI.provider() ? tidyIdea(idea.id) : null;
+  if (AI.provider() && S.settings.ai?.sort !== false && catSrc !== 'ai' && (text || drafts.length)) refineWithAI(idea.id, catSrc === 'manual', tidyP || drafts.length ? Promise.all([tidyP, ...drafts.map(p => p.readP)]) : null);
   for (const p of drafts) {
     try {
       const ref = await Store.putPhoto(p.id, p.blob, p.thumb);
@@ -2431,6 +2531,30 @@ function openDetail(id) {
 }
 function closeDetail() { if (Voice.on && Voice.target === 'detail') Voice.stop(); flushDetailEdits(); Dict.detail.reset(); S.openId = null; $('#sheet').hidden = true; $('#panel').innerHTML = ''; }
 ACT.closeDetail = () => closeDetail();
+// Under the note: whether it was tidied, what was actually said, and going back to it
+function renderTidyBits() {
+  const el = $('#dTidy'), i = S.ideas.get(S.openId); if (!el || !i) return;
+  const open = S.showRaw === i.id, voicey = i.via === 'voice' || /(^|\s)(uh|um)[\s,.]/i.test(i.text || '');
+  const h = Tidying.has(i.id) ? `<span class="small">${ic('sparkle')}Tidying the wording…</span>`
+    : i.raw && i.tidy ? `<span class="small">${ic('sparkle')}${i.tidy === 'ai' ? 'Tidied from your dictation' : 'Ums and repeats taken out'}</span><button type="button" class="btn sm ghost" data-a="tidyShow" aria-expanded="${open}">${open ? 'Hide' : 'Show'} what you said</button>${i.tidy !== 'ai' && AI.provider() ? '<button type="button" class="btn sm ghost" data-a="tidyAgain">Write it up properly</button>' : ''}${open ? `<div class="rawbox"><div class="rawtext">${esc(i.raw)}</div><div class="row"><button type="button" class="btn sm ghost" data-a="tidyUndo">${ic('undo')}Use what I said</button>${AI.provider() && i.tidy === 'ai' ? `<button type="button" class="btn sm ghost" data-a="tidyAgain">${ic('refresh')}Tidy again</button>` : ''}</div></div>` : ''}`
+    : (i.text || '').trim() && voicey ? `<button type="button" class="btn sm ghost" data-a="tidyNow">${ic('sparkle')}Tidy up the wording</button>` : '';
+  if (barHTML.get(el) !== h) { barHTML.set(el, h); el.innerHTML = h; }
+}
+ACT.tidyShow = () => { S.showRaw = S.showRaw === S.openId ? null : S.openId; renderTidyBits(); };
+ACT.tidyNow = () => {
+  const id = S.openId, i = S.ideas.get(id); if (!i) return; flushDetailEdits();
+  if (!(i.text || '').trim()) return;
+  i.raw = i.text; i.text = localTidy(i.text) || i.text; i.tidy = 'basic'; putIdea(i); renderDetail();
+  if (AI.provider()) tidyIdea(id, { loud: true });
+  else Toast.show('The ums and repeats are gone. With Claude, or a Gemini key in Settings, it also writes full sentences.');
+};
+ACT.tidyAgain = () => { flushDetailEdits(); tidyIdea(S.openId, { loud: true }); };
+ACT.tidyUndo = () => {
+  const id = S.openId, i = S.ideas.get(id); if (!i?.raw) return; flushDetailEdits();
+  const prev = { text: i.text, raw: i.raw, tidy: i.tidy };
+  i.text = i.raw; delete i.raw; delete i.tidy; putIdea(i); S.showRaw = null; renderDetail();
+  Toast.show('Back to what you said', { action: () => { const k = S.ideas.get(id); if (k) { Object.assign(k, prev); putIdea(k); if (S.openId === id) renderDetail(); } } });
+};
 ACT.detMic = () => {
   if (!Voice.available()) { Toast.show('Dictation isn’t offered here. Your keyboard’s mic button works instead.'); return; }
   if (Voice.on && Voice.target !== 'detail') { Voice.stop(); return; }
@@ -2472,7 +2596,7 @@ function renderDetail(full = false) {
   if (!i || i.deleted) { closeDetail(); return; }
   if (full || !panel.firstElementChild) {
     panel.innerHTML = `<div class="phead" id="dHead"></div><div class="pbody">
-<div id="dMain"><div class="meta" id="dMeta" style="padding-top:14px"></div><label class="sr" for="dTitle">Title</label><textarea class="titlein" id="dTitle" rows="1"></textarea><label class="sr" for="dText">Idea</label><textarea class="textin" id="dText" rows="3" placeholder="Write the idea…"></textarea><p class="interim" id="dInterim" hidden></p><div class="dictbar" id="dDict"></div></div>
+<div id="dMain"><div class="meta" id="dMeta" style="padding-top:14px"></div><label class="sr" for="dTitle">Title</label><textarea class="titlein" id="dTitle" rows="1"></textarea><label class="sr" for="dText">Idea</label><textarea class="textin" id="dText" rows="3" placeholder="Write the idea…"></textarea><p class="interim" id="dInterim" hidden></p><div class="dictbar" id="dDict"></div><div class="tidyline" id="dTidy"></div></div>
 <div class="psec" id="dPhotos"></div>
 <div class="psec" id="dAlso"></div>
 <div class="psec"><h3>${ic('target')}Where to apply</h3><label class="sr" for="dApplyIn">Where to apply</label><textarea class="field" id="dApplyIn" placeholder="Where, when or with whom could this idea be put to work?"></textarea><div id="dApplyChips" style="margin-top:10px"></div></div>
@@ -2489,7 +2613,7 @@ function renderDetail(full = false) {
     for (const el of [t, x, a]) el.addEventListener('blur', () => flushDetailEdits());
     t.value = i.title || ''; x.value = i.text || ''; a.value = i.apply || '';
     requestAnimationFrame(() => { autoGrow(t); autoGrow(x); });
-    renderDictBars();
+    renderDictBars(); renderTidyBits();
   }
   const c = catById(i.cat);
   dpatch('#dHead', `<button type="button" class="ibtn ghost" data-a="closeDetail" aria-label="Close">${ic('chevl')}</button><button type="button" class="chip cat" style="${catStyle(c)}" data-a="pickCat" data-id="${esc(i.id)}" title="Change category"><i class="dot"></i>${esc(c.name)}${ic('chevd')}</button><span class="grow"></span>${pill(i)}<button type="button" class="ibtn ghost" data-a="ideaMenu" data-id="${esc(i.id)}" aria-label="More actions">${ic('dots')}</button>`);
@@ -2497,6 +2621,7 @@ function renderDetail(full = false) {
   dpatch('#dMeta', `<span>${ic('clock')}${esc(F.full.format(i.createdAt))}</span>${i.via && i.via !== 'text' ? `<span>${ic(i.via === 'voice' ? 'mic' : i.via === 'photo' ? 'camera' : 'download')}${esc(i.via)}</span>` : ''}${src ? `<span>${esc(src)}</span>` : ''}${i.updatedAt - i.createdAt > 60e3 ? `<span>edited ${esc(ago(i.updatedAt))}</span>` : ''}<button type="button" class="btn ghost sm" data-a="editTime" data-id="${esc(i.id)}">Change date</button>`);
   $('#dTitle').placeholder = (i.title ? '' : firstLine(i.text)) || 'Title (optional)';
   setIdle($('#dTitle'), i.title || ''); setIdle($('#dText'), i.text || ''); setIdle($('#dApplyIn'), i.apply || '');
+  renderTidyBits();
 
   // photos
   const ps = i.photos || [];
@@ -3398,7 +3523,7 @@ ${IN_CLAUDE ? `<p class="muted" style="margin-bottom:10px">${AI.claude ? 'Claude
   : `<p class="muted" style="margin-bottom:12px">Add a Gemini API key to sort ideas and read photos with Gemini. Without a key, keywords do the sorting on this device. The key stays in this browser and is never put in backups or packs.</p>
 <label class="lbl" for="gemKey">Gemini API key</label><div class="row"><input class="field" id="gemKey" type="password" autocomplete="off" spellcheck="false" placeholder="AIza…" value="${esc(gkey)}" style="flex:1;min-width:200px"><button type="button" class="btn sm" data-a="gemSave">Save key</button>${gkey ? '<button type="button" class="btn sm ghost danger" data-a="gemClear">Remove</button>' : ''}</div>
 <label class="lbl" for="gemModel" style="margin-top:12px">Model</label><div class="row"><input class="field" id="gemModel" list="gemModels" value="${esc(S.settings.gemini?.model || 'gemini-3.5-flash-lite')}" style="flex:1;min-width:200px"><datalist id="gemModels"></datalist><button type="button" class="btn sm" data-a="gemModels" ${gkey ? '' : 'disabled'}>Load models</button><button type="button" class="btn sm" data-a="gemTest" ${gkey ? '' : 'disabled'}>Test</button></div><p class="small" id="gemMsg" style="margin-top:6px">Get a key at aistudio.google.com. Flash-Lite models are fast and cheap for sorting.</p>`}
-<div style="margin-top:12px"><label class="switch"><input type="checkbox" id="aiSort" ${S.settings.ai?.sort !== false ? 'checked' : ''}><span>Sort new ideas with AI${prov ? '' : ' (when available)'}</span></label><label class="switch"><input type="checkbox" id="aiPhotos" ${S.settings.ai?.photos !== false ? 'checked' : ''}><span>Read photos with AI (text and a plain-English summary)</span></label></div></div>
+<div style="margin-top:12px"><label class="switch"><input type="checkbox" id="aiSort" ${S.settings.ai?.sort !== false ? 'checked' : ''}><span>Sort new ideas with AI${prov ? '' : ' (when available)'}</span></label><label class="switch"><input type="checkbox" id="aiTidy" ${S.settings.ai?.tidy !== false ? 'checked' : ''}><span>Tidy dictated notes: leave out the ums and ahs and write proper sentences${prov ? '' : ' (without AI, only the ums and repeats go)'}. What you said is kept.</span></label><label class="switch"><input type="checkbox" id="aiPhotos" ${S.settings.ai?.photos !== false ? 'checked' : ''}><span>Read photos with AI (text and a plain-English summary)</span></label></div></div>
 <div class="card sec"><h3 class="h3">${ic('mic')} Voice</h3><p class="muted" style="margin-bottom:10px">${Voice.kind === 'claude' ? 'Dictation runs through Claude in this view.' : Voice.kind === 'web' ? 'The red mic uses this browser’s speech recognition, which needs an internet connection. Offline, use your keyboard’s mic.' : 'This view can’t dictate, but your keyboard’s mic button works in the capture box.'}</p><label class="lbl" for="voiceAuto">After a pause in dictation (red mic or keyboard mic), save the idea unless you tap Delete</label><select class="field" id="voiceAuto" style="max-width:320px;margin-bottom:12px">${[[0, 'Off: I’ll tap Save'], [3, 'After 3 seconds'], [5, 'After 5 seconds'], [8, 'After 8 seconds'], [12, 'After 12 seconds']].map(([v, l]) => `<option value="${v}" ${+(S.settings.voiceAutoSave ?? 5) === v ? 'selected' : ''}>${l}</option>`).join('')}</select>${!IN_CLAUDE ? `<label class="lbl" for="voiceLang">Dictation language</label><select class="field" id="voiceLang" style="max-width:320px">${VOICE_LANGS.map(([v, l]) => `<option value="${v}" ${S.settings.voiceLang === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>` : ''}</div>
 <div class="card sec"><div class="row" style="margin-bottom:4px"><h3 class="h3" style="margin:0">Categories</h3><span class="grow"></span><button type="button" class="btn sm" data-a="newCat">${ic('plus')}New category</button></div><p class="small">Keywords drive sorting when AI is off. Ideasbook also learns from the categories you pick.</p>
 ${S.settings.categories.filter(c => !c.deleted).map(c => `<div class="catedit" style="${catStyle(c)}"><button type="button" class="sw" data-a="catColor" data-id="${esc(c.id)}" aria-label="Colour for ${esc(c.name)}">${catIcon(c)}</button><div style="min-width:0"><label class="sr" for="cn-${esc(c.id)}">Name</label><input class="field" id="cn-${esc(c.id)}" data-catname="${esc(c.id)}" value="${esc(c.name)}" style="font-weight:600;margin-bottom:8px"><label class="sr" for="ck-${esc(c.id)}">Keywords</label><textarea class="field" id="ck-${esc(c.id)}" data-catkw="${esc(c.id)}" placeholder="Keywords, separated by commas">${esc(c.kw || '')}</textarea><p class="small" style="margin-top:4px">${plural(liveIdeas().filter(i => i.cat === c.id).length, 'idea')}${c.hidden ? ' · hidden from capture and filters' : ''}</p></div><div class="list" style="gap:6px"><button type="button" class="btn sm ghost" data-a="catHide" data-id="${esc(c.id)}">${c.hidden ? 'Show' : 'Hide'}</button>${!c.builtin && !catInUse(c.id) ? `<button type="button" class="btn sm ghost danger" data-a="catDel" data-id="${esc(c.id)}">Delete</button>` : ''}</div></div>`).join('')}</div>
@@ -3407,6 +3532,7 @@ ${!IN_CLAUDE ? `<div class="card sec"><h3 class="h3">${ic('phone')} Install</h3>
   for (const el of $$('[data-catname]', body)) el.addEventListener('change', () => { const c = S.settings.categories.find(x => x.id === el.dataset.catname); const v = el.value.trim(); if (c && v && v !== c.name) { c.name = v.slice(0, 40); saveSettings(); refresh(); } });
   for (const el of $$('[data-catkw]', body)) el.addEventListener('change', () => { const c = S.settings.categories.find(x => x.id === el.dataset.catkw); if (c) { c.kw = el.value; saveSettings(); } });
   $('#aiSort')?.addEventListener('change', e => { S.settings.ai = { ...S.settings.ai, sort: e.target.checked }; saveSettings(); });
+  $('#aiTidy')?.addEventListener('change', e => { S.settings.ai = { ...S.settings.ai, tidy: e.target.checked }; saveSettings(); });
   $('#aiPhotos')?.addEventListener('change', e => { S.settings.ai = { ...S.settings.ai, photos: e.target.checked }; saveSettings(); });
   $('#voiceLang')?.addEventListener('change', e => { S.settings.voiceLang = e.target.value; saveSettings(); });
   $('#voiceAuto')?.addEventListener('change', e => { S.settings.voiceAutoSave = +e.target.value; saveSettings(); renderCapHint(); });
