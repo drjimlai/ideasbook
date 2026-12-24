@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>Ideasbook</title>
-<meta name="claude:search" content="Ideasbook is a personal idea notebook app. You capture ideas by typing, dictating or adding photos; each is dated, sorted into seven life categories such as Health, Wealth and Wisdom, linked to related ideas, and tracked from not applied to applied. It has a timeline, a links map, an activity trail and a workbench that compiles ideas into book drafts. Warm editorial look with serif headings, a saffron capture band and dark mode; similar to a commonplace book, zettelkasten or idea journal.">
+<meta name="claude:search" content="Ideasbook is a personal idea notebook app. You capture ideas by typing, dictating or adding photos; each is dated, sorted into seven life categories such as Health, Wealth and Wisdom, linked to related ideas, and tracked from not applied to applied. It has a timeline, a links map, an activity trail and a workbench that compiles ideas into book drafts. A sync file keeps two copies in step. Warm editorial look with serif headings, a saffron capture band and dark mode; similar to a commonplace book, zettelkasten or idea journal.">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" type="image/png" sizes="64x64" href="icon-64.png">
@@ -1190,7 +1190,7 @@ let lastStoreErr = 0;
 function storeError(e) {
   console.warn('store error', e);
   const c = e?.code;
-  if (c === 'quota_exceeded' || /quota/i.test(e?.name || '')) { Toast.show('Storage is full, so new changes aren’t being saved. Export a backup and remove old photos.'); Sync.warn = 'Storage full'; }
+  if (c === 'quota_exceeded' || /quota/i.test(e?.name || '')) { Toast.show('Storage is full, so new changes aren’t being saved. Save a sync file and remove old photos.'); Sync.warn = 'Storage full'; }
   else if (c === 'revoked' || c === 'not_granted') { Sync.warn = 'Read only'; if (Date.now() - lastStoreErr > 20000) Toast.show('Changes can’t be saved in this view right now.'); }
   else if (c === 'invalid_argument') { Sync.warn = 'Not saved'; if (Date.now() - lastStoreErr > 20000) Toast.show('A change couldn’t be saved here.'); }
   else if (Date.now() - lastStoreErr > 20000) Toast.show('A change couldn’t be saved. It will stay on screen; try again shortly.');
@@ -1640,6 +1640,25 @@ const Voice = {
 };
 // Windows has its own voice typing (Windows key + H) that works in any text box
 function onWindows() { return /Windows/i.test(navigator.userAgent || ''); }
+// The screen going dark ends dictation (the page is hidden), so the screen stays on while the mic listens
+const KeepAwake = {
+  lock: null, want: false, failed: false,
+  async on() {
+    this.want = true;
+    if (this.lock || document.hidden) return;
+    if (!navigator.wakeLock?.request) { this.failed = true; return; }
+    try {
+      const l = await navigator.wakeLock.request('screen');
+      if (!this.want) { l.release().catch(() => {}); return; }
+      this.lock = l; this.failed = false;
+      l.addEventListener?.('release', () => { if (this.lock === l) this.lock = null; });
+    } catch { this.failed = true; }
+    renderCapHint();
+  },
+  off() { this.want = false; const l = this.lock; this.lock = null; l?.release?.().catch(() => {}); }
+};
+// The system drops the lock whenever the page is hidden; take it again on return if still wanted
+document.addEventListener('visibilitychange', () => { if (!document.hidden && KeepAwake.want) KeepAwake.on(); });
 function kbDictation() { return onWindows() ? 'Press the Windows key + H to dictate instead.' : 'Your keyboard’s mic button works instead.'; }
 function autoSaveSecs() { return +(S.settings.voiceAutoSave ?? 5); }
 // Saves what is in the capture box, unless it is empty or only a category said ahead of the idea
@@ -1660,6 +1679,7 @@ function kbVoiceInput(e) {
 // A pause in keyboard dictation offers Delete or Add now, then saves by itself
 function kbArm() {
   clearTimeout(kbQuiet); kbQuiet = 0;
+  KeepAwake.on();
   const secs = autoSaveSecs(); if (!(secs > 0)) return;
   kbQuiet = setTimeout(() => { kbQuiet = 0; if (!Voice.on && S.draft.kbVoice) { Review.hide(); savePendingIdea({ keepListening: true }); } }, secs * 1000);
   Review.arm(secs);
@@ -1912,6 +1932,7 @@ function ring(pct, color, size = 48, label = true) {
   return `<svg class="ring" viewBox="0 0 48 48" width="${size}" height="${size}" aria-hidden="true"><circle cx="24" cy="24" r="${r}" fill="none" stroke="var(--soft2)" stroke-width="6"/>${pct > 0 ? `<circle cx="24" cy="24" r="${r}" fill="none" stroke="${esc(color)}" stroke-width="6" stroke-linecap="round" stroke-dasharray="${(C * pct / 100).toFixed(2)} ${C.toFixed(2)}" transform="rotate(-90 24 24)"/>` : ''}${label ? `<text x="24" y="28.5" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--ink)" font-family="var(--sans)">${pct}%</text>` : ''}</svg>`;
 }
 function pill(i) { return `<button class="pill" type="button" data-s="${esc(i.status || 'not_applied')}" data-a="cycle" data-id="${esc(i.id)}" title="Tap to move to ${esc(ST[nextStatus(i.status || 'not_applied')].label)}">${esc(ST[i.status]?.label || 'Not applied')}</button>`; }
+function claudeBtn(i) { return `<button type="button" class="btn sm" data-a="copyClaude" data-id="${esc(i.id)}" title="Copy this idea and mark it Applied">${ic('copy')}Copy for Claude</button>`; }
 function ideaCard(i, { check = false, showDate = false } = {}) {
   const nC = (i.comments || []).filter(x => !x.deleted).length, nL = (i.links || []).length, ph = i.photos || [], body = ideaBody(i), sel = check && S.checked.has(i.id);
   const also = (i.also || []).filter(a => a !== i.cat).map(a => catById(a).name);
@@ -1919,7 +1940,7 @@ function ideaCard(i, { check = false, showDate = false } = {}) {
 ${check ? `<input type="checkbox" class="check" ${sel ? 'checked' : ''} tabindex="-1" aria-hidden="true">` : ''}<div style="display:grid;gap:8px;min-width:0">
 <div class="meta">${catChip(i.cat)}${also.length ? `<span>+ ${esc(also.join(', '))}</span>` : ''}<span>${ic('clock')}${esc(showDate ? F.dshort.format(i.createdAt) + ', ' : '')}${esc(F.time.format(i.createdAt))}</span>${i.via === 'voice' ? `<span>${ic('mic')}voice</span>` : ''}</div>
 <h4>${esc(ideaTitle(i))}</h4>${body ? `<p class="snip">${esc(short(body, 260))}</p>` : ''}
-<div class="foot">${pill(i)}${nL ? `<span class="meta"><span title="Links">${ic('link')}${nL}</span></span>` : ''}${nC ? `<span class="meta"><span title="Work trail">${ic('msg')}${nC}</span></span>` : ''}${ph.length ? `<span class="minithumbs">${ph.slice(0, 3).map(p => `<img data-pref="${esc(i.id)}/${esc(p.id)}" alt="">`).join('')}</span>` : ''}</div>
+<div class="foot">${pill(i)}${check ? '' : claudeBtn(i)}${nL ? `<span class="meta"><span title="Links">${ic('link')}${nL}</span></span>` : ''}${nC ? `<span class="meta"><span title="Work trail">${ic('msg')}${nC}</span></span>` : ''}${ph.length ? `<span class="minithumbs">${ph.slice(0, 3).map(p => `<img data-pref="${esc(i.id)}/${esc(p.id)}" alt="">`).join('')}</span>` : ''}</div>
 </div></article>`;
 }
 function hydrateImgs(root = document) {
@@ -1938,6 +1959,17 @@ function autoGrow(ta) { if (!ta) return; ta.style.height = 'auto'; ta.style.heig
 
 // ---- status / open / checks (shared actions) ----
 ACT.cycle = el => setStatus(el.dataset.id);
+// Copies the whole idea, then marks it Applied. The status only moves if the copy worked.
+ACT.copyClaude = async el => {
+  const id = el.dataset.id; if (S.openId === id) flushDetailEdits();
+  const i = S.ideas.get(id); if (!i || i.deleted) return;
+  const parts = [(i.title || '').trim(), (i.text || '').trim(), (i.apply || '').trim() ? 'Where to apply it: ' + i.apply.trim() : '', ...(i.photos || []).map(p => [p.summary, p.ocr].filter(Boolean).join('\n')).filter(Boolean).map(t => 'From a photo: ' + t)];
+  if (!(await copyText(parts.filter(Boolean).join('\n\n')))) { Toast.show('Copy didn’t work here, so the status wasn’t changed.'); return; }
+  const from = i.status || 'not_applied';
+  if (from === 'applied') { Toast.show('Copied. Paste it into Claude.'); return; }
+  setStatus(id, 'applied', { toast: false });
+  Toast.show('Copied and marked Applied', { action: () => { if (S.ideas.get(id)?.status === 'applied') setStatus(id, from, { toast: false }); } });
+};
 ACT.open = el => openDetail(el.dataset.id);
 ACT.toggleCheck = el => { const id = el.dataset.id; S.checked.has(id) ? S.checked.delete(id) : S.checked.add(id); renderTimeline(); };
 
@@ -1958,6 +1990,7 @@ function initCapture() {
     if (Dict.capture.segs.length && Dict.capture.prune()) renderDictBars();
   });
   ta.addEventListener('pointerdown', () => { if (Voice.on && Voice.target === 'capture' && ta.value.trim()) Review.hold(); });
+  ta.addEventListener('blur', () => { if (!Voice.on) KeepAwake.off(); }); // keyboard dictation is over
   ta.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); ACT.saveIdea(); } });
   document.addEventListener('paste', e => {
     if (S.view !== 'capture' || !$('#sheet').hidden || $('#dlgHost').children.length) return;
@@ -1988,17 +2021,22 @@ function initCapture() {
     state: (on, reason) => {
       const capOn = on && Voice.target === 'capture', b = $('#micBtn'); b.classList.toggle('on', capOn); b.setAttribute('aria-pressed', String(capOn)); b.innerHTML = ic(capOn ? 'stop' : 'mic'); b.setAttribute('aria-label', capOn ? 'Stop dictation' : 'Dictate');
       if (!on) { $('#capInterim').hidden = true; const di = $('#dInterim'); if (di) di.hidden = true; Review.hide(); }
+      if (on) KeepAwake.on(); else if (!S.draft.kbVoice) KeepAwake.off();
       if (/not-allowed|not_granted|service-not-allowed/.test(reason || '')) Toast.show('Microphone access was refused. You can type, or use your keyboard’s mic.');
       else if (reason === 'audio-capture') Toast.show('No microphone was found.');
       else if (reason === 'language-not-supported') Toast.show('That dictation language isn’t supported. Change it in Settings.');
       else if (reason === 'no_answer' || reason === 'unavailable') Toast.show('Dictation didn’t start in this window. ' + kbDictation());
       else if (reason === 'rate_limited' || reason === 'upstream_error') Toast.show('Dictation hit a snag. Try again in a moment.');
       else if (reason === 'network') Toast.show('The red mic needs an internet connection. Use your keyboard’s mic instead.');
-      // Listening that ends another way (Claude's own Stop, the screen going off, the one-hour limit) still keeps the idea
-      if (!on && Voice.target === 'capture' && autoSaveSecs() > 0 && /^(viewer_stopped|hidden|time_limit)$/.test(reason || '')) savePendingIdea();
+      // Listening that ends another way (Claude's own Stop, the screen going off, the one-hour limit) still keeps the idea,
+      // and Carry on adds the rest of it to that same idea
+      let cut = false;
+      if (!on && Voice.target === 'capture' && autoSaveSecs() > 0 && /^(viewer_stopped|hidden|time_limit)$/.test(reason || '') && savePendingIdea()) { Voice.cut = { id: S.lastSaved, at: Date.now(), reason }; cut = true; }
       // ...and says so, last, so the note isn't pushed out by the save messages; the hint keeps it until the mic is tapped again
-      Voice.note = on ? '' : reason === 'hidden' ? 'Dictation stopped when the screen went off or you left the page. Tap the mic to carry on.' : reason === 'time_limit' ? 'Dictation stopped after a long stretch. Tap the mic to carry on.' : '';
-      if (Voice.note) Toast.show(Voice.note, { ms: 8000 });
+      const carry = cut ? 'What it heard is saved. Tap Carry on to add the rest to the same idea.' : 'Tap the mic to carry on.';
+      if (on) Voice.note = '';
+      else if (reason === 'hidden' || reason === 'time_limit') Voice.note = (reason === 'hidden' ? 'Dictation stopped when the screen went off or you left the page. ' : 'Dictation stopped after a long stretch. ') + carry;
+      if (Voice.note && !cut) Toast.show(Voice.note, { ms: 8000 }); // with Carry on showing, the bar and hint say it
       if (!on && Voice.target === 'detail' && Dict.detail.redo) finishRedo();
       renderCapHint(); renderDictBars();
     }
@@ -2022,6 +2060,8 @@ function finishRedo() {
 }
 function dictBarHTML(t) {
   const on = Voice.on && Voice.target === t, n = Dict[t].segs.length, can = Voice.available();
+  const cut = t === 'capture' && !on && !Review.on && Voice.cut && Date.now() - Voice.cut.at < 6 * 3600e3 && !$('#capText').value.trim() && S.ideas.get(Voice.cut.id) && !S.ideas.get(Voice.cut.id).deleted;
+  if (cut) return `<span class="cd">${{ hidden: 'Stopped when the screen went off', time_limit: 'Stopped after a long stretch' }[Voice.cut.reason] || 'Dictation stopped'}</span><button type="button" class="btn sm primary" data-a="carryOn">${ic('mic')}Carry on</button><button type="button" class="btn sm ghost" data-a="cutDismiss" aria-label="Dismiss">${ic('x')}</button>`;
   if (t === 'capture' && Review.on) return `<span class="cd" role="status">${Review.held ? 'Not saved yet' : `Saving in <b>${Review.left()}</b>…`}</span><button type="button" class="btn sm danger" data-a="dictDelete">${ic('trash')}Delete</button><button type="button" class="btn sm primary" data-a="dictAddNow">${ic('check')}Add now</button>`;
   return `${on ? '<span class="live"><i></i>Listening</span>' : ''}${t === 'detail' && can ? `<button type="button" class="btn sm${on ? ' accent' : ''}" data-a="detMic" aria-pressed="${on}">${ic(on ? 'stop' : 'mic')}${on ? 'Stop' : 'Dictate'}</button>` : ''}${n ? `<button type="button" class="btn sm ghost" data-a="dictUndo" data-t="${t}">${ic('undo')}Undo last phrase</button>` : ''}${t === 'detail' || on || n ? `<button type="button" class="btn sm ghost" data-a="dictRedo" data-t="${t}">${ic('refresh')}${can ? 'Start over' : 'Clear text'}</button>` : ''}`;
 }
@@ -2086,6 +2126,16 @@ function rearmAutoSave() {
   if (!(autoSaveSecs() > 0) || !$('#capText').value.trim()) return;
   if (Voice.on && Voice.target === 'capture') Voice.words(); else if (S.draft.kbVoice) kbArm();
 }
+// Opens the idea that was cut off and keeps dictating into it, so the thought stays in one idea
+ACT.carryOn = () => {
+  const c = Voice.cut; Voice.cut = null; Voice.note = ''; renderDictBars(); renderCapHint();
+  const i = c && S.ideas.get(c.id); if (!i || i.deleted) return;
+  openDetail(i.id);
+  const x = $('#dText'); if (x) { const n = x.value.length; try { x.setSelectionRange(n, n); } catch {} }
+  if (!Voice.available()) { Toast.show('Dictation isn’t offered here. ' + kbDictation()); x?.focus(); return; }
+  Dict.detail.ideaId = i.id; Voice.target = 'detail'; Voice.start(); renderDictBars();
+};
+ACT.cutDismiss = () => { Voice.cut = null; Voice.note = ''; renderDictBars(); renderCapHint(); };
 ACT.dictAddNow = () => { Review.hide(); if (!savePendingIdea({ keepListening: true })) Toast.show('There’s nothing to add yet.'); };
 ACT.dictDelete = () => {
   const ta = $('#capText'), prev = ta.value, prevSegs = Dict.capture.segs.slice();
@@ -2109,7 +2159,7 @@ function renderCapHint() {
   const qs = +(S.settings.voiceAutoSave ?? 5);
   $('#capHint').textContent = Review.held ? 'Not saving by itself while you fix it. Tap Add now when it’s right, or keep talking.'
     : !Voice.on && Voice.note ? Voice.note
-    : Voice.on && Voice.target === 'capture' ? (Voice.live ? (qs > 0 ? `Listening… pause after each idea. It saves itself after ${qs} seconds unless you tap Delete.` : 'Listening… tap the red button to stop. If a phrase comes out wrong, tap Undo last phrase.') : 'Starting the microphone… tap the red button to cancel.')
+    : Voice.on && Voice.target === 'capture' ? (Voice.live ? (qs > 0 ? `Listening… pause after each idea. It saves itself after ${qs} seconds unless you tap Delete.` : 'Listening… tap the red button to stop. If a phrase comes out wrong, tap Undo last phrase.') + (KeepAwake.failed ? ' Keep the screen on: if it turns off, dictation stops.' : '') : 'Starting the microphone… tap the red button to cancel.')
     : S.draft.kbVoice && qs > 0 ? `Keyboard dictation: pause after each idea. It saves itself after ${qs} seconds unless you tap Delete.`
     : (Voice.kind === 'web' && !navigator.onLine ? 'Offline: tap the box, then your keyboard’s mic. ' : Voice.available() ? 'Tap the red mic to dictate. ' : onWindows() ? 'Tip: press the Windows key + H to dictate. ' : 'Tip: your keyboard’s mic button works for dictation. ') + 'Photos can be pasted or dropped straight in.';
 }
@@ -2188,7 +2238,7 @@ ACT.draftPhotoRm = el => { const d = S.draft, p = d.photos.find(x => x.id === el
 ACT.mic = () => {
   if (!Voice.available() && !Voice.on) { Toast.show(IN_CLAUDE ? 'Dictation isn’t offered in this window. ' + kbDictation() : 'This browser can’t dictate. Use your keyboard’s mic button, or type.'); $('#capText').focus(); return; }
   if (Voice.on && Voice.target !== 'capture') { Voice.stop(); return; } // listening on an idea's page: just stop
-  Voice.target = 'capture';
+  Voice.target = 'capture'; if (!Voice.on) { Voice.cut = null; Voice.note = ''; }
   // Hands-free: the red button means "done", so stop, let the last words land, then keep the idea
   if ((Voice.on || Voice.want) && autoSaveSecs() > 0) { Review.hide(); Voice.stop().then(() => savePendingIdea()); return; }
   Voice.toggle(); renderDictBars();
@@ -2239,9 +2289,10 @@ ACT.saveIdea = async o => {
   let title = '';
   if (catSrc === 'ai' && d.aiTitle && (text.length > 90 || !text)) title = d.aiTitle;
   if (!text && !title) title = d.photos.map(p => p.read?.title).find(Boolean) || '';
-  const idea = makeIdea({ text, cat, catSrc, also: d.also, via: d.via, title });
+  const idea = makeIdea({ text, cat, catSrc, also: d.also, via: d.via, title }); S.lastSaved = idea.id;
   const drafts = d.photos.slice(), links = d.links.slice();
   S.draft = freshDraft(); ta.value = ''; autoGrow(ta); LS.del('draft'); Dict.capture.reset(); Review.hide(); renderDictBars();
+  if (!Voice.on) KeepAwake.off();
   renderCapturePhotos(); renderCaptureSort(); renderCaptureLinks(); renderCapHint();
   putIdea(idea, { render: false });
   logAct('capture', { idea: idea.id, title: ideaTitle(idea), cat, via: idea.via });
@@ -2468,7 +2519,7 @@ function renderDetail(full = false) {
     .filter(id => id !== i.id && !(i.links || []).includes(id) && !(i.dismissed || []).includes(id)).map(id => S.ideas.get(id)).filter(x => x && !x.deleted).slice(0, 4);
   const row = (o, isSugg) => { const oc = catById(o.cat); return `<div class="linkrow"><i class="dot" style="${catStyle(oc)};width:10px;height:10px;border-radius:50%;background:var(--c);flex:none"></i><div class="lt" data-a="open" data-id="${esc(o.id)}" tabindex="0"><b>${esc(ideaTitle(o))}</b><span class="small">${esc(oc.name)} · ${esc(ST[o.status]?.label || '')}</span></div>${isSugg ? `<button type="button" class="btn sm" data-a="acceptLink" data-id="${esc(i.id)}" data-o="${esc(o.id)}">${ic('link')}Link</button><button type="button" class="ibtn ghost" data-a="dismissLink" data-id="${esc(i.id)}" data-o="${esc(o.id)}" aria-label="Dismiss suggestion">${ic('x')}</button>` : `<button type="button" class="ibtn ghost" data-a="unlink" data-id="${esc(i.id)}" data-o="${esc(o.id)}" aria-label="Remove link">${ic('x')}</button>`}</div>`; };
   dpatch('#dLinks', `<h3>${ic('link')}Linked ideas<span class="grow"></span><button type="button" class="btn sm" data-a="addLink" data-id="${esc(i.id)}">${ic('plus')}Link</button></h3><div class="list">${linked.length ? linked.map(o => row(o, false)).join('') : '<p class="small">No links yet. Linking ideas across categories shows up on the Links map.</p>'}</div>${sugg.length ? `<p class="lbl" style="margin-top:16px">Suggested</p><div class="list">${sugg.map(o => row(o, true)).join('')}</div>` : ''}`);
-  dpatch('#dEnd', `<div class="row"><button type="button" class="btn" data-a="shareOne" data-id="${esc(i.id)}">${ic('qr')}Share</button><button type="button" class="btn" data-a="compileOne" data-id="${esc(i.id)}">${ic('book')}Add to compilation</button><span class="grow"></span><button type="button" class="btn danger" data-a="delIdea" data-id="${esc(i.id)}">${ic('trash')}Delete</button></div>`);
+  dpatch('#dEnd', `<div class="row">${claudeBtn(i).replace('btn sm', 'btn')}<button type="button" class="btn" data-a="shareOne" data-id="${esc(i.id)}">${ic('qr')}Share</button><button type="button" class="btn" data-a="compileOne" data-id="${esc(i.id)}">${ic('book')}Add to compilation</button><span class="grow"></span><button type="button" class="btn danger" data-a="delIdea" data-id="${esc(i.id)}">${ic('trash')}Delete</button></div>`);
 }
 
 // ---- detail actions ----
@@ -2763,7 +2814,7 @@ function evText(e) {
     case 'restore': return `Restored ${q(e.title)}`;
     case 'import': return `Imported ${plural(e.n || 0, 'idea')}${e.from ? ' from ' + esc(e.from) : ''}${e.via ? ' (' + esc(e.via) + ')' : ''}`;
     case 'export': return `Exported ${q(e.title)} as ${esc(e.format || 'a file')}`;
-    case 'pack': return `Made a ${esc(e.scope || '')} sync pack with ${plural(e.n || 0, 'idea')}`;
+    case 'pack': return `Made a ${e.scope === 'sync file' ? 'sync file' : esc(e.scope || '') + ' sync pack'} with ${plural(e.n || 0, 'idea')}`;
     case 'compile': return `${esc(e.detail || 'Updated')} compilation ${q(e.title)}`;
     default: return esc(e.type);
   }
@@ -2963,7 +3014,7 @@ function renderCompilePane(c) {
 <label class="lbl" for="cmpSub">Subtitle</label><input class="field" id="cmpSub" value="${esc(c.subtitle)}" style="margin-bottom:12px">
 <label class="lbl" for="cmpAuthor">Author</label><input class="field" id="cmpAuthor" value="${esc(c.author)}" style="margin-bottom:12px">
 <label class="lbl" for="cmpIntro">Introduction</label><textarea class="field" id="cmpIntro" placeholder="A few lines to open the book (optional)">${esc(c.intro)}</textarea>
-<div class="sec"><p class="lbl">Backups of everything</p><div class="row"><button type="button" class="btn sm" data-a="backupJSON">${ic('download')}Full backup (.json)</button><button type="button" class="btn sm" data-a="backupCSV">${ic('download')}All ideas (.csv)</button></div></div>`;
+<div class="sec"><p class="lbl">Everything</p><div class="row"><button type="button" class="btn sm" data-a="backupJSON">${ic('download')}Save sync file</button><button type="button" class="btn sm" data-a="backupCSV">${ic('download')}All ideas (.csv)</button></div></div>`;
     for (const sw of $$('input[data-opt]', pane)) sw.addEventListener('change', () => { const cc = curComp(); cc.opts = { ...cc.opts, [sw.dataset.opt]: sw.checked }; saveComp(cc); renderCompilePane(cc); renderBookSoon(); });
     const bindF = (id, key) => $('#' + id).addEventListener('input', e => { const cc = curComp(); cc[key] = e.target.value; if (key === 'author') { S.settings.author = e.target.value; saveSettings(); } saveComp(cc); renderBookSoon(); });
     bindF('cmpTitle', 'title'); bindF('cmpSub', 'subtitle'); bindF('cmpAuthor', 'author'); bindF('cmpIntro', 'intro');
@@ -3130,6 +3181,7 @@ ${q ? `<div class="qr">${q.svg}</div><p class="small" style="text-align:center;m
 }
 
 // ---- packs ----
+let packMissed = 0;
 async function buildPack(scope, { ids = null, since = 0, cat = null, photos = false } = {}) {
   let ideas = [...S.ideas.values()];
   if (scope === 'delta') ideas = ideas.filter(i => (i.updatedAt || 0) > since);
@@ -3137,10 +3189,11 @@ async function buildPack(scope, { ids = null, since = 0, cat = null, photos = fa
   else if (scope === 'category') ideas = ideas.filter(i => !i.deleted && (i.cat === cat || (i.also || []).includes(cat)));
   const out = { format: 'ideasbook-pack', v: 1, scope, createdAt: Date.now(), since: scope === 'delta' ? since : undefined, device: { id: DEVICE.id, name: DEVICE.name },
     ideas: ideas.map(portable), cats: customCatsFor(ideas.filter(i => !i.deleted)), comps: [], activity: [], photos: {} };
+  packMissed = 0;
   if (scope === 'all' || scope === 'backup') { out.comps = [...S.comps.values()].map(clone); out.cats = S.settings.categories.filter(c => !c.builtin).map(c => ({ id: c.id, name: c.name, color: c.color, kw: c.kw || '', hidden: !!c.hidden, deleted: !!c.deleted })); out.catEdits = S.settings.categories.filter(c => c.builtin).map(c => ({ id: c.id, name: c.name, color: c.color, kw: c.kw, hidden: !!c.hidden })); }
   if (scope === 'delta') out.comps = [...S.comps.values()].filter(c => (c.updatedAt || 0) > since).map(clone);
   if (scope === 'backup' || scope === 'all') out.activity = S.activity.slice(0, 3000);
-  if (photos) for (const i of ideas) for (const p of (i.deleted ? [] : i.photos || [])) { const b = await Store.photoBlob(p.ref, false); if (b) out.photos[p.id] = await blobToDataURL(b); }
+  if (photos) for (const i of ideas) for (const p of (i.deleted ? [] : i.photos || [])) { const b = await Store.photoBlob(p.ref, false); if (b) out.photos[p.id] = await blobToDataURL(b); else packMissed++; }
   return out;
 }
 const SCOPES = [['all', 'All'], ['delta', 'Delta'], ['checked', 'Checked'], ['category', 'By category']];
@@ -3149,14 +3202,14 @@ async function exportPack(scope, opts) {
   try {
     const pack = await buildPack(scope, opts); t.finish(true);
     if (!pack.ideas.length && scope !== 'backup') { Toast.show('Nothing to pack for that choice.'); return false; }
-    const json = JSON.stringify(pack), name = `Ideasbook ${scope === 'backup' ? 'backup' : scope} ${toDateInput(Date.now())}.ideasbook.json`;
+    const json = JSON.stringify(pack), name = scope === 'backup' ? `ideasbook-sync-${toDateInput(Date.now())}.json` : `Ideasbook ${scope} ${toDateInput(Date.now())}.ideasbook.json`;
     let ok = false;
     if (opts?.share) ok = await Files.shareFile(name, json, 'application/json');
     if (!ok) ok = await Files.save(name, json, 'application/json');
     if (ok) {
       if (scope !== 'backup') { S.settings.lastPackAt = pack.createdAt; S.settings.devices = { ...(S.settings.devices || {}), [DEVICE.id]: { ...(S.settings.devices?.[DEVICE.id] || {}), name: DEVICE.name, lastOut: pack.createdAt } }; saveSettings(); }
       else { S.settings.lastBackupAt = pack.createdAt; saveSettings(); }
-      logAct('pack', { scope: scope === 'backup' ? 'backup' : SCOPES.find(s => s[0] === scope)?.[1], n: pack.ideas.filter(i => !i.deleted).length });
+      logAct('pack', { scope: scope === 'backup' ? 'sync file' : SCOPES.find(s => s[0] === scope)?.[1], n: pack.ideas.filter(i => !i.deleted).length });
     }
     return ok;
   } catch (e) { t.finish(true); Toast.show('Couldn’t make the pack: ' + (e?.message || e)); return false; }
@@ -3168,11 +3221,12 @@ function ideasCSV(list) {
   return '\ufeff' + [cols.map(q).join(','), ...rows].join('\r\n');
 }
 ACT.backupJSON = async () => {
-  const n = liveIdeas().reduce((s, i) => s + (i.photos || []).length, 0);
-  let photos = false;
-  if (n) { const v = await Dlg.open({ title: 'Full backup', body: `<p class="muted">Include your ${plural(n, 'photo')}? The file gets bigger, but restores everything.</p>`, actions: [{ label: 'Cancel', value: null, ghost: true }, { label: 'Words only', value: 'no' }, { label: 'Include photos', value: 'yes', primary: true }], dismiss: null }); if (!v) return; photos = v === 'yes'; }
-  exportPack('backup', { photos });
+  if (!await exportPack('backup', { photos: true })) return;
+  Toast.show(packMissed ? `Sync file saved, but ${plural(packMissed, 'photo')} couldn’t be included` : 'Sync file saved');
+  if (S.view === 'share') renderShare(); else if (S.view === 'prefs') renderPrefs();
 };
+const syncCard = () => `<div class="card sec" style="margin-top:0"><h3 class="h3">${ic('refresh')} Keep two copies in step</h3><p class="muted" style="margin-bottom:12px">${IN_CLAUDE ? 'Using Ideasbook on your phone too? Save a file here and load it there, or the other way round. The newest version of each idea is kept, and notes from both sides stay.' : 'Your ideas are stored on this device only. ' + (S.settings.lastBackupAt ? 'Last sync file saved ' + esc(ago(S.settings.lastBackupAt)) + '.' : 'No sync file saved yet. Save one so your ideas survive if this device is lost or the app is removed.')}</p>
+<div class="row"><button type="button" class="btn" data-a="backupJSON" ${Files.canSave() ? '' : 'disabled'}>${ic('download')}Save sync file</button><button type="button" class="btn" data-a="rxFile">${ic('upload')}Load sync file</button></div><p class="small" style="margin-top:10px">The file holds every idea, with photos. Keep it private.</p></div>`;
 ACT.backupCSV = async () => { const list = liveIdeas().sort((a, b) => a.createdAt - b.createdAt); if (!list.length) { Toast.show('No ideas yet.'); return; } if (await Files.save(`Ideasbook ideas ${toDateInput(Date.now())}.csv`, ideasCSV(list), 'text/csv')) logAct('export', { title: 'All ideas', format: 'CSV' }); };
 
 // ---- import / merge ----
@@ -3189,21 +3243,22 @@ async function importDialog(p) {
     if (inc.deleted) st = cur && !cur.deleted && (inc.updatedAt || 0) > (cur.updatedAt || 0) ? 'del' : 'skip';
     else if (!cur || (cur.deleted && (inc.updatedAt || 0) > (cur.updatedAt || 0))) st = 'new';
     else if ((inc.updatedAt || 0) > (cur.updatedAt || 0)) st = 'upd';
-    else st = 'same';
+    else st = (cur.photos || []).some(ph => !ph.ref && p.photos?.[ph.id]) ? 'upd' : 'same';
     rows.push({ inc, st });
   }
-  const pick = rows.filter(r => r.st !== 'skip'), counts = { new: 0, upd: 0, same: 0, del: 0 }; for (const r of pick) counts[r.st]++;
+  const sync = p.scope === 'backup', nComps = (p.comps || []).filter(c => c?.id && (c.updatedAt || 0) > (S.comps.get(c.id)?.updatedAt || (S.comps.has(c.id) ? 0 : -1))).length;
+  const pick = rows.filter(r => r.st !== 'skip' && !(sync && r.st === 'same')), counts = { new: 0, upd: 0, same: 0, del: 0 }; for (const r of pick) counts[r.st]++;
   const nPhotos = Object.keys(p.photos || {}).length;
   const badge = { new: '<span class="badge new">New</span>', upd: '<span class="badge upd">Newer</span>', same: '<span class="badge">Up to date</span>', del: '<span class="badge">Deleted there</span>' };
   const from = p.device?.name ? `from ${esc(p.device.name)}` : '';
-  if (!pick.length) { Toast.show('Nothing new in that pack.'); return; }
-  const body = `<p class="muted">${[counts.new && plural(counts.new, 'new idea'), counts.upd && plural(counts.upd, 'update'), counts.del && plural(counts.del, 'deletion'), counts.same && counts.same + ' already up to date'].filter(Boolean).join(' · ')} ${from}${p.createdAt ? ' · packed ' + esc(F.full.format(p.createdAt)) : ''}</p>
+  if (!pick.length && !(sync && nComps)) { Toast.show(sync ? 'Nothing new in this file' : 'Nothing new in that pack.'); return; }
+  const body = `<p class="muted">${[counts.new && plural(counts.new, 'new idea'), counts.upd && plural(counts.upd, 'update'), counts.del && plural(counts.del, 'deletion'), counts.same && counts.same + ' already up to date', sync && nComps && plural(nComps, 'book draft')].filter(Boolean).join(' · ')} ${from}${p.createdAt ? ' · packed ' + esc(F.full.format(p.createdAt)) : ''}</p>
 <div class="impl">${pick.map((r, k) => `<label><input type="checkbox" class="check" data-k="${k}" ${r.st === 'same' ? '' : 'checked'}><span style="min-width:0"><b class="serif">${esc(r.inc.deleted ? (S.ideas.get(r.inc.id) ? ideaTitle(S.ideas.get(r.inc.id)) : 'Deleted idea') : ideaTitle(r.inc))}</b><br><span class="small">${r.inc.deleted ? '' : esc(catById(r.inc.cat).name || '') + ' · ' + esc(F.dshort.format(r.inc.createdAt || Date.now()))}</span></span>${badge[r.st]}</label>`).join('')}</div>
 ${nPhotos ? `<label class="switch"><input type="checkbox" id="impPhotos" checked><span>Bring the ${plural(nPhotos, 'photo')} too</span></label>` : ''}<p class="small">Where both sides changed an idea, the newer version wins and work-trail notes from both are kept.</p>`;
-  const v = await Dlg.open({ title: 'Import ideas', body, wide: true, actions: [{ label: 'Cancel', value: null, ghost: true }, { label: 'Merge', primary: true, value: w => ({ ks: $$('input[data-k]', w).filter(x => x.checked).map(x => +x.dataset.k), photos: !!$('#impPhotos', w)?.checked }) }], dismiss: null });
-  if (!v || !v.ks.length) return;
+  const v = await Dlg.open({ title: sync ? 'Load this sync file?' : 'Import ideas', body, wide: true, actions: [{ label: 'Cancel', value: null, ghost: true }, { label: sync ? 'Load' : 'Merge', primary: true, value: w => ({ ks: $$('input[data-k]', w).filter(x => x.checked).map(x => +x.dataset.k), photos: !!$('#impPhotos', w)?.checked }) }], dismiss: null });
+  if (!v || (!v.ks.length && !(sync && nComps))) return;
   const n = await mergePack(p, v.ks.map(k => pick[k].inc), v.photos);
-  Toast.show(`Merged ${plural(n, 'idea')}`); refresh();
+  Toast.show(sync ? 'Sync file loaded' : `Merged ${plural(n, 'idea')}`); refresh();
 }
 function sanitizeIdea(x) {
   const t = Date.now();
@@ -3270,7 +3325,7 @@ function renderShare() {
   const scopeN = { all: all.length, delta: sinceN, checked: nChecked, category: nCat }[sc];
   const devs = Object.entries(S.settings.devices || {}).filter(([id]) => id !== DEVICE.id).sort((a, b) => (b[1].lastIn || 0) - (a[1].lastIn || 0));
   const latest = all.sort((a, b) => b.createdAt - a.createdAt)[0];
-  body.innerHTML = `<div class="grid2">
+  body.innerHTML = `${syncCard()}<div class="grid2 sec">
 <div class="card"><h3 class="h3">${ic('qr')} Quick share</h3><p class="muted" style="margin-bottom:12px">Turn ideas into a QR code, an IDEASBOOK-CODE${!IN_CLAUDE && /^https?:$/.test(location.protocol) ? ', an import link' : ''} or plain text.</p><div class="list">
 ${latest ? `<button type="button" class="btn" style="justify-content:flex-start" data-a="qsLatest">${ic('bulb')}Latest: ${esc(short(ideaTitle(latest), 36))}</button>` : ''}
 <button type="button" class="btn" style="justify-content:flex-start" data-a="qsChecked" ${nChecked ? '' : 'disabled'}>${ic('check')}Checked in timeline (${nChecked})</button>
@@ -3290,8 +3345,8 @@ ${IN_CLAUDE && Store.kind() === 'claude' ? `<div class="note" style="margin-bott
 <label class="lbl" for="devName">This device</label><div class="row"><input class="field" id="devName" value="${esc(DEVICE.name)}" style="flex:1"><button type="button" class="btn sm" data-a="devRename">Save</button></div>
 <p class="small" style="margin-top:6px">ID ${esc(DEVICE.id.slice(-8))}${S.settings.devices?.[DEVICE.id]?.lastOut ? ' · last pack sent ' + esc(ago(S.settings.devices[DEVICE.id].lastOut)) : ''}</p>
 <div style="margin-top:10px">${devs.length ? devs.map(([id, d]) => `<div class="devrow">${ic('phone')}<div style="flex:1;min-width:0"><b>${esc(d.name || 'Device')}</b><div class="small">Last pack received ${d.lastIn ? esc(ago(d.lastIn)) : '–'}${d.nIn ? ' · ' + plural(d.nIn, 'idea') : ''}${d.packAt ? ' · packed ' + esc(F.dshort.format(d.packAt)) : ''}</div></div></div>`).join('') : '<p class="small">Devices appear here after you import a pack from them.</p>'}</div></div>
-<div class="card"><h3 class="h3">${ic('file')} Backups</h3><p class="muted" style="margin-bottom:12px">${S.settings.lastBackupAt ? 'Last full backup ' + esc(ago(S.settings.lastBackupAt)) + '.' : 'No full backup yet.'} A backup is a pack of everything; restoring merges it back.</p>
-<div class="list"><button type="button" class="btn" style="justify-content:flex-start" data-a="backupJSON" ${Files.canSave() ? '' : 'disabled'}>${ic('download')}Full backup (.json)</button><button type="button" class="btn" style="justify-content:flex-start" data-a="backupCSV" ${Files.canSave() ? '' : 'disabled'}>${ic('download')}All ideas as a spreadsheet (.csv)</button><button type="button" class="btn" style="justify-content:flex-start" data-a="rxFile">${ic('upload')}Restore from a backup or pack</button></div></div></div>`;
+<div class="card"><h3 class="h3">${ic('file')} Spreadsheet</h3><p class="muted" style="margin-bottom:12px">A list of all your ideas to open in Excel or Google Sheets.</p>
+<div class="list"><button type="button" class="btn" style="justify-content:flex-start" data-a="backupCSV" ${Files.canSave() ? '' : 'disabled'}>${ic('download')}All ideas as a spreadsheet (.csv)</button></div></div></div>`;
   $('#packSince')?.addEventListener('change', e => { const t = fromDateInput(e.target.value); S.packSince = isNaN(t) ? 0 : t; renderShare(); });
   $('#packCat')?.addEventListener('change', e => { S.packCat = e.target.value; renderShare(); });
   $('#packPhotos')?.addEventListener('change', e => { S.packPhotos = e.target.checked; });
@@ -3318,7 +3373,7 @@ const VOICE_LANGS = [['', 'Same as this device'], ['en-US', 'English (US)'], ['e
 function renderPrefs() {
   const body = $('#prefsBody'); if (!canRender(body)) return;
   const theme = window.__ibTheme?.get() || 'system', prov = AI.provider(), k = Store.kind();
-  const store = { claude: 'Saved privately to your Claude account and available wherever you open this Ideasbook.', local: 'Saved in this browser (IndexedDB). Nothing leaves this device unless you share or pack it.', memory: 'This browser is blocking storage, so ideas vanish when you close it. Save a backup from Share & devices.', pending: 'Opening storage…' }[k];
+  const store = { claude: 'Saved privately to your Claude account and available wherever you open this Ideasbook.', local: 'Saved in this browser (IndexedDB). Nothing leaves this device unless you share or pack it.', memory: 'This browser is blocking storage, so ideas vanish when you close it. Save a sync file from Share & devices.', pending: 'Opening storage…' }[k];
   const gkey = LS.get('gemkey', '');
   body.innerHTML = `<div class="grid2">
 <div class="card"><h3 class="h3">Appearance</h3><div class="seg" role="group" aria-label="Theme">${[['system', 'System'], ['light', 'Light'], ['dark', 'Dark']].map(([id, l]) => `<button type="button" data-a="theme" data-t="${id}" aria-pressed="${theme === id}">${ic(id === 'dark' ? 'moon' : id === 'light' ? 'sun' : 'phone')}${esc(l)}</button>`).join('')}</div></div>
@@ -3334,7 +3389,7 @@ ${IN_CLAUDE ? `<p class="muted" style="margin-bottom:10px">${AI.claude ? 'Claude
 <div class="card sec"><div class="row" style="margin-bottom:4px"><h3 class="h3" style="margin:0">Categories</h3><span class="grow"></span><button type="button" class="btn sm" data-a="newCat">${ic('plus')}New category</button></div><p class="small">Keywords drive sorting when AI is off. Ideasbook also learns from the categories you pick.</p>
 ${S.settings.categories.filter(c => !c.deleted).map(c => `<div class="catedit" style="${catStyle(c)}"><button type="button" class="sw" data-a="catColor" data-id="${esc(c.id)}" aria-label="Colour for ${esc(c.name)}">${catIcon(c)}</button><div style="min-width:0"><label class="sr" for="cn-${esc(c.id)}">Name</label><input class="field" id="cn-${esc(c.id)}" data-catname="${esc(c.id)}" value="${esc(c.name)}" style="font-weight:600;margin-bottom:8px"><label class="sr" for="ck-${esc(c.id)}">Keywords</label><textarea class="field" id="ck-${esc(c.id)}" data-catkw="${esc(c.id)}" placeholder="Keywords, separated by commas">${esc(c.kw || '')}</textarea><p class="small" style="margin-top:4px">${plural(liveIdeas().filter(i => i.cat === c.id).length, 'idea')}${c.hidden ? ' · hidden from capture and filters' : ''}</p></div><div class="list" style="gap:6px"><button type="button" class="btn sm ghost" data-a="catHide" data-id="${esc(c.id)}">${c.hidden ? 'Show' : 'Hide'}</button>${!c.builtin && !catInUse(c.id) ? `<button type="button" class="btn sm ghost danger" data-a="catDel" data-id="${esc(c.id)}">Delete</button>` : ''}</div></div>`).join('')}</div>
 ${!IN_CLAUDE ? `<div class="card sec"><h3 class="h3">${ic('phone')} Install</h3><p class="muted" style="margin-bottom:10px">Ideasbook is a single-file web app. Host this file anywhere with https (GitHub Pages, Netlify Drop, your own site) and install it to your home screen.</p><div class="row">${installEvt ? `<button type="button" class="btn primary sm" data-a="install">${ic('download')}Install Ideasbook</button>` : `<span class="small">${/iPhone|iPad/.test(navigator.userAgent) ? 'In Safari: Share → Add to Home Screen.' : 'Use your browser’s “Install app” or “Add to Home screen” menu item.'}</span>`}</div><p class="small" style="margin-top:12px">For full offline start-up, put <b>sw.js</b> next to the HTML file. <a href="#" data-a="swKit">Get sw.js</a></p></div>` : ''}
-<div class="card sec"><h3 class="h3">Data</h3><div class="row"><button type="button" class="btn sm" data-a="go" data-v="share">${ic('download')}Backups and sync packs</button></div><p class="small" style="margin-top:10px">Ideasbook ${esc(APP_VERSION)} · ${esc(liveIdeas().length + ' ideas')} · device ${esc(DEVICE.name)}</p></div>`;
+<div class="sec">${syncCard()}</div><div class="sec"><p class="small">Ideasbook ${esc(APP_VERSION)} · ${esc(liveIdeas().length + ' ideas')} · device ${esc(DEVICE.name)}</p></div>`;
   for (const el of $$('[data-catname]', body)) el.addEventListener('change', () => { const c = S.settings.categories.find(x => x.id === el.dataset.catname); const v = el.value.trim(); if (c && v && v !== c.name) { c.name = v.slice(0, 40); saveSettings(); refresh(); } });
   for (const el of $$('[data-catkw]', body)) el.addEventListener('change', () => { const c = S.settings.categories.find(x => x.id === el.dataset.catkw); if (c) { c.kw = el.value; saveSettings(); } });
   $('#aiSort')?.addEventListener('change', e => { S.settings.ai = { ...S.settings.ai, sort: e.target.checked }; saveSettings(); });
@@ -3345,7 +3400,7 @@ ${!IN_CLAUDE ? `<div class="card sec"><h3 class="h3">${ic('phone')} Install</h3>
   if (navigator.storage?.estimate) navigator.storage.estimate().then(est => { const el = $('#storeEst'); if (el && est?.usage != null) el.textContent = `Using about ${(est.usage / 1048576).toFixed(1)} MB${est.quota ? ' of ' + Math.round(est.quota / 1048576) + ' MB available' : ''}.`; }).catch(() => {});
 }
 ACT.theme = el => { window.__ibTheme?.set(el.dataset.t); renderPrefs(); };
-ACT.persist = async () => { try { const ok = await navigator.storage.persist(); Toast.show(ok ? 'The browser will keep Ideasbook’s data.' : 'The browser said no. Keep regular backups.'); } catch { Toast.show('This browser doesn’t support that.'); } };
+ACT.persist = async () => { try { const ok = await navigator.storage.persist(); Toast.show(ok ? 'The browser will keep Ideasbook’s data.' : 'The browser said no. Save a sync file regularly.'); } catch { Toast.show('This browser doesn’t support that.'); } };
 ACT.gemSave = () => { const v = $('#gemKey').value.trim(); LS.set('gemkey', v); Toast.show(v ? 'Key saved in this browser' : 'Key removed'); renderPrefs(); renderCaptureSort(); };
 ACT.gemClear = () => { LS.del('gemkey'); renderPrefs(); renderCaptureSort(); };
 ACT.gemModels = async () => { const msg = $('#gemMsg'); msg.textContent = 'Loading models…'; try { const list = await geminiModels(); $('#gemModels').innerHTML = list.map(m => `<option value="${esc(m)}">`).join(''); msg.textContent = `${list.length} models available. Tap the model box to pick one.`; } catch (e) { msg.textContent = 'Couldn’t load models: ' + (e?.message || e); } };
@@ -3443,7 +3498,7 @@ async function bootLocal() {
   const ls = await LocalStore.open();
   Store.use(ls || new MemoryStore());
   await Store.a.load(applyStoreMsg);
-  if (!ls) setBanner('This browser won’t let Ideasbook store anything (private mode or blocked storage). Ideas vanish when you close it, so save a backup from Share &amp; devices.');
+  if (!ls) setBanner('This browser won’t let Ideasbook store anything (private mode or blocked storage). Ideas vanish when you close it, so save a sync file from Share &amp; devices.');
   setupPWA();
 }
 async function bootClaude() {
@@ -3461,7 +3516,7 @@ async function bootClaude() {
     if (!ok) { staleNote = true; Sync.stale = true; setBanner('Still reaching your saved ideas, so this may be out of date for a moment.'); }
   } else {
     const ls = await LocalStore.open(); Store.use(ls || new MemoryStore()); await Store.a.load(applyStoreMsg);
-    setBanner(ls ? 'Your Claude-saved Ideasbook couldn’t be reached, so ideas are kept in this browser for now. Sign in to keep them with your account.' : 'Ideasbook can’t save in this view. Save a backup from Share &amp; devices before you close it.');
+    setBanner(ls ? 'Your Claude-saved Ideasbook couldn’t be reached, so ideas are kept in this browser for now. Sign in to keep them with your account.' : 'Ideasbook can’t save in this view. Save a sync file from Share &amp; devices before you close it.');
   }
 }
 function roundRectPath(g, x, y, w, h, r) { g.beginPath(); g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r); g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath(); }
